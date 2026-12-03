@@ -5,7 +5,7 @@
 > CardKit 2.0 的 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 插件，不修改
 > Hermes 源码。主回复在卡内流式更新；长回答会接续到后续卡片，澄清问题使用独立交互卡。
 
-[![version](https://img.shields.io/badge/version-0.7.23-blue.svg)](https://github.com/zayn-0101/LarkDeck/releases)
+[![version](https://img.shields.io/badge/version-0.7.24-blue.svg)](https://github.com/zayn-0101/LarkDeck/releases)
 [![AH (Hermes Agent) 0.21.x](https://img.shields.io/badge/AH-0.21.x-blueviolet.svg)](https://github.com/NousResearch/hermes-agent)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -105,6 +105,9 @@ plugins:
   官方实现；元素通道到期时先在同一张卡上续命，续命失败才降级为整卡替换。消息被撤回或删除时，是否补发
   由 Hermes 核心决定。
 - **客户端差异**：客户端不支持卡片 2.0 能力时，部分组件可能不渲染或降级；卡片界面文案跟随客户端语言，AI 正文与部分 markdown 文案（工具动作 / 状态词等）语言固定。能力边界与替代形态见[卡片能力](docs/guide/card-capabilities.md)。
+- **过程信息（v0.7.24）**：上游长任务心跳（`⏳ … — N 分钟 …`）按结构识别，只合入主卡面板标题；识别覆盖 17 套 locale 的 label 与分钟单位，但**轮数和活动名只解析简体中文、繁体中文与英文**，其他语言只显示通用「⏳ 处理中」（连工具名一起丢）。「像心跳但没被白名单认出」的写法不会被当成心跳，会退化成普通中间卡并留一条限流日志；`generic` 模式心跳不识别。`cards=false` 时心跳仍是纯文本；`unified_panel=false` 时，有 active 主卡才会静默抑制（不写标题、不建卡），没有 active 主卡时专用卡仍会建。
+- **心跳专用卡（残余）**：聊天里没有活跃的结构化主卡时，心跳仍会建一张专用静默卡；v0.7.24 只把卡面归一化为**固定中文**短句（markdown 卡面不支持双语，英文客户端也显示中文），**不含已运行时长**，并且回合结束后**不会** patch 成「✅ 已完成」、也**不会**删除。后续给专用卡加回合标识后再做终态处理。
+- **ACP 压缩回执**：billion-context 一类代理注入的压缩回执（`📦 [ACP] …` 等 9 种图标）只在非回合的中间消息里按行剥离：只有回执时整条不再出现；回执后还有模型旁白时保留旁白，这条消息仍走普通中间消息路径（通常是一张卡）；`📊 [ACP] acp_status` 多行报告块与未识别的回执形状保持原样（fail-open，最多留一条 60 秒限流日志）。逐行剥离可能删掉**中间消息**里整行同形的引用文本（例如代码围栏中的一行），最终回答不受影响。
 - **推理正文**：需要 Hermes 开启 `plugins.stream_reasoning_deltas`（默认关闭）；未开启时过程面板只显示工具步骤。默认 `auto` 模式下，`/larkdeck status --detail` 会说明关闭原因。
 - **命令时机**：在飞书网关里，生成回答期间发送的命令会排队到回合结束；CLI / TUI 中会立即执行。
 - **统计口径**：页脚指标与 `/larkdeck status` 的记录是进程级累计，多会话并发时不区分会话；超长回答分卡后，`/stop` 只重绘最新一张卡。

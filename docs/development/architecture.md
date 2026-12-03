@@ -109,6 +109,11 @@ send_stream_frame("") ──► 中间帧（累积全文）──► send_stream
 会跳过或停止。中间帧不重放外层面板的 `expanded`；推理子面板只在元素首次出现时发
 展开态，之后保留用户选择。
 
+`send()` 在心跳分支之前先处理 ACP 压缩回执：只对 `_interim_send` 的中间消息逐行剥离「行首图标 +
+`[ACP]` + 空格」的 marker（marker-only 丢弃、marker+旁白保留旁白、`acp_status` 报告块 fail-open）。
+本地化心跳按 17 套 locale 的 label / 分钟单位结构识别，只合入 active 结构化主卡的标题；轮数与活动
+仅解析简/繁/英。无 active 主卡时仍走专用静默卡（卡面归一化，终态 patch 待回合身份）。
+
 无法继续的正文写入失败返回 `False`，由核心停用本回合 native 并回落 `send/edit`。
 装饰失败、同卡降级与撤回各有独立处理，不能把所有失败都写成“立即退纯文本”。
 

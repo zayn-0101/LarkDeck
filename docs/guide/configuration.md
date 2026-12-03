@@ -110,7 +110,7 @@ plugins:
 - **tool_row_icon** · `string` · 默认 `"line"`
   工具行图标形态。`line` 用飞书官方线性图标；`emoji` 是旧版 emoji 内联降级。示例：`tool_row_icon: "emoji"`。
 - **unified_panel** · `boolean` · 默认 `true`
-  把推理与工具合并成底部一个可折叠的执行详情（panel）。关掉后过程信息不再上卡。示例：`unified_panel: false`。
+  把推理与工具合并成底部一个可折叠的执行详情（panel）。关掉后主卡不再显示执行详情面板，心跳也不再写主卡标题；但**无 active 主卡时的心跳专用静默卡不受这项控制，仍会出现**。示例：`unified_panel: false`。
 - **panel_expanded** · `boolean` · 默认 `false`
   **回合结束**时面板是否展开。展开态占屏幕，默认收起。示例：`panel_expanded: true`。
 - **streaming_panel_expanded** · `boolean` · 默认 `true`

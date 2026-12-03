@@ -6,7 +6,7 @@
 > Feishu CardKit 2.0, with no Hermes source patches. The main reply streams in its card; long
 > answers continue in follow-up cards, and clarify prompts use separate interactive cards.
 
-[![version](https://img.shields.io/badge/version-0.7.23-blue.svg)](https://github.com/zayn-0101/LarkDeck/releases)
+[![version](https://img.shields.io/badge/version-0.7.24-blue.svg)](https://github.com/zayn-0101/LarkDeck/releases)
 [![AH (Hermes Agent) 0.21.x](https://img.shields.io/badge/AH-0.21.x-blueviolet.svg)](https://github.com/NousResearch/hermes-agent)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -100,6 +100,28 @@ See [Commands](docs/guide/commands.md).
   whether to resend it. Clients that do not support card 2.0 may render fewer components or simpler
   forms; card chrome follows the client language, while model output and some markdown labels are
   language-fixed. See [Card capabilities](docs/guide/card-capabilities.md).
+- **Process messages (v0.7.24)**: upstream long-running heartbeats (`⏳ … — N min …`) are
+  recognized structurally and merged into the main card's panel title only. Label and minute-unit
+  recognition covers the 17 bundled locales, but **round counts and activity names are parsed only
+  for Simplified Chinese, Traditional Chinese and English**; other locales show the generic
+  `⏳ 处理中` and drop the tool name. Shapes that look like a heartbeat but are not recognized fall
+  back to a normal interim card and leave a rate-limited log; `generic`-mode heartbeats are not
+  recognized. With `cards=false` heartbeats stay plain text. With `unified_panel=false` a heartbeat
+  is suppressed only while an active main card exists; with no active main card the dedicated
+  quiet card is still created.
+- **Dedicated heartbeat card (residual)**: when no active structured main card exists, a heartbeat
+  still creates one dedicated quiet card. v0.7.24 only normalizes its body to a **fixed Chinese**
+  sentence (markdown card bodies carry no bilingual variants, so English clients see Chinese too) and **drops
+  the elapsed minutes**; it is **never** patched to `✅ done` after the turn and **never** deleted.
+  Terminal handling is left for a later version, once the dedicated card carries a turn identity.
+- **ACP compression notices**: compression receipts injected by proxies such as billion-context
+  (`📦 [ACP] …` plus 8 other icons) are stripped line-by-line only from non-turn interim
+  messages: receipt-only messages disappear; a receipt followed by model narration keeps the
+  narration and still goes out as a normal interim message (usually a card); the multi-line
+  `📊 [ACP] acp_status` report block and unrecognized receipt shapes stay untouched (fail-open, at
+  most one rate-limited log line per 60 s). Line stripping can remove a whole `[ACP]`-shaped line
+  quoted inside an interim message (for example inside a code fence); the final answer is
+  unaffected.
 - **Reasoning text**: requires Hermes `plugins.stream_reasoning_deltas` (off by default); without it the panel shows tool steps only. In the default `auto` mode, `/larkdeck status --detail` explains why reasoning is disabled.
 - **Command timing**: in the Feishu gateway, commands sent while a reply is streaming are queued until the turn ends; the CLI / TUI runs them immediately.
 - **Scope of counters**: footer metrics and `/larkdeck status` records are process-wide, not per conversation; after a long answer splits cards, `/stop` recolors only the newest card.
