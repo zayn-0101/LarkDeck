@@ -2843,25 +2843,110 @@ def _ld_is_system_notice(content: str) -> bool:
     return text.startswith(tuple(p.replace("\ufe0f", "") for p in _LD_SYSTEM_NOTICE_PREFIXES))
 
 
-#: V075：上游长任务心跳的稳定字面量（`gateway/run_turn.py:3757`，默认 mode）。
+#: V083（v0.7.24）：billion-context 注入的 ACP 回执 marker 是**非回合中间消息**
+#: （`_interim_send=True`），以前会被 `send()` 的非回合分支渲染成一张独立卡（真机
+#: `📦 [ACP] Compressed …` 红框 + 带「回复某人」）。判据必须**图标白名单 + `[ACP]`
+#: + 空格**三件齐全：只看图标会吞掉「真实回答以 📦 开头」，只看裸 `[ACP]` 子串会误伤正文。
+#: ⚠️ 9 个图标**逐个**带 `\ufe0f?`（T5-U1）：真机复制文本里 emoji 常带 VS16（`📦️`），
+#: 只在 🗄/♻/✂ 上加会让另外 6 个图标漏网（实测 `📦️ [ACP] …` 的 removed=0）。
+_LD_ACP_LINE_RE = re.compile(r"^[ \t]*(?:📦\ufe0f?|📤\ufe0f?|🔍\ufe0f?|📊\ufe0f?|🗄\ufe0f?|♻\ufe0f?|✂\ufe0f?|🫧\ufe0f?|❌\ufe0f?)[ \t]*\[ACP\][ \t]+[^\n]*$")
+#: `📊 [ACP] acp_status result…` 是**多行报告**的头（聚合压缩状态）。整条 fail-open：
+#: 剥掉标题只会留下无头报告体，比不过滤更糟。判据是**前缀**（T5-U6）：真机还会出现
+#: 同行带内容的变体（`… result: blocks: 3`），只认精确整行会把整条报告吞掉。
+_LD_ACP_STATUS_HEAD_RE = re.compile(
+    r"^[ \t]*📊\ufe0f?[ \t]*\[ACP\][ \t]+acp_status\b")
+
+
+def _ld_strip_acp_notice(content: Any) -> Tuple[str, int, bool]:
+    """逐行剥离 ACP 回执 marker → ``(清理后正文, 移除行数, 是否 acp_status 块)``。
+
+    * marker-only（含两枚连排）⇒ 清理后为空串，调用方**丢弃整条消息**；
+    * marker + 模型旁白 ⇒ 只剥 marker 行，旁白照常走后面的卡片/纯文本路径；
+    * `acp_status` 报告块 ⇒ ``(原文, 0, True)``：整条 fail-open（含前面可能有的 marker 行）。
+    """
+    text = str(content or "")
+    lines = text.splitlines()
+    if any(_LD_ACP_STATUS_HEAD_RE.match(line) for line in lines):
+        return text, 0, True
+    kept = [line for line in lines if not _LD_ACP_LINE_RE.match(line)]
+    return "\n".join(kept).strip(), len(lines) - len(kept), False
+
+
+#: V075：上游长任务心跳的稳定字面量（`gateway/run_turn.py`，默认 mode）。
 #: generic 模式的文案来自 `_generic_status_phrase`，没有可枚举前缀，本批次不识别；
 #: 这条限制写进 README「已知限制」，等上游给独立 metadata 标记后再收口。
 _LD_WORKING_PREFIX = "⏳ Working — "
 
+#: V083（v0.7.24）：17 套 locale 的 `working_heartbeat` label（`locales/*.yaml`）。
+#: 白名单是判据：认不出的形状**不**当心跳（inactivity warning / commentary / 真实回答
+#: 都不能被吞）。上游改词或新增 locale 时退化为「普通中间卡」，并留一条限流日志。
+_LD_HB_LABELS = (
+    "正在处理", "處理中", "作業中", "작업 중", "Работаю", "Працюю", "يعمل",
+    "Ag obair", "Al lavoro", "Arbeite", "Çalışıyor", "Dolgozom",
+    "En cours", "Trabajando", "Trabalhando", "Working", "Werk",
+)
+#: V083：分钟单位（同上）。`45%` / `10 s` / `3 minimum` 不在表里 ⇒ 不是心跳。
+_LD_HB_MINUTE_UNITS = (
+    "minutes", "minute", "mins", "分钟", "分鐘", "Min.", "min", "分", "분",
+    "мин", "хв", "دقيقة", "nóim", "dk", "perc",
+)
+_LD_HB_LABEL_RE = "|".join(re.escape(x) for x in sorted(_LD_HB_LABELS, key=len, reverse=True))
+_LD_HB_UNIT_RE = "|".join(re.escape(x) for x in sorted(_LD_HB_MINUTE_UNITS, key=len, reverse=True))
+#: `⏳ {label} — {n} {unit}[ — {rest}]`：en/em dash 1~2 个，数字与单位之间允许无空格
+#: （ko/ja/zh 模板都没有）。结尾的 `(?=…)` 挡住 `min` 吃掉 `minimum` 的前缀。
+_LD_HB_HEAD_RE = re.compile(
+    rf"^\s*⏳\ufe0f?\s*(?:{_LD_HB_LABEL_RE})\s*[—–]{{1,2}}\s*(?P<mins>\d+)\s*"
+    rf"(?:{_LD_HB_UNIT_RE})(?=\s|$|[—–])(?:\s*[—–]{{1,2}}\s*(?P<rest>.+))?$",
+    re.IGNORECASE,
+)
+_LD_HB_ITER_RE = re.compile(r"^iteration\s+(?P<n>\d+)(?:/\d+)?\s*(?:,\s*(?P<rest>.*))?$")
+#: V083/T5-U2：简/繁轮数解析。⚠️ 事实边界：上游 17 套 locale **都**本地化了
+#: `display.iteration_progress`（ja イテレーション / ko 반복 / de Iteration / ar التكرار…），
+#: 但本版只解析 zh / zh-hant / en 三种；其它 locale 的轮数词认不出，活动原文也认不出
+#: （`_ld_hb_phase` 退 `hb.working`，de `Iteration 12` 还因本行下面的 `re.search` 无
+#: IGNORECASE 拿不到）⇒ 卡面只剩「⏳ 处理中」，**连工具名一起丢**。这是「识别 17 locale、
+#: 归一化只覆盖中/繁/英」的已知差异，别写成「所有语言都支持」。
+_LD_HB_ITER_ZH_RE = re.compile(
+    r"^第\s*(?P<n>\d+)(?:/\d+)?\s*(?:轮迭代|輪)\s*(?:[,，]\s*(?P<rest>.*))?$")
+#: V083：**只看形状**的观测正则 —— 「像心跳但没认出来」要留一条限流日志，
+#: 否则上游新增 locale / 改词时插件静默退化成「每拍一张新卡」，无从排查。
+_LD_HB_SHAPE_RE = re.compile(r"^\s*⏳\ufe0f?\s*\S.*?[—–]{1,2}\s*\d+\s*\S+")
+
+
+def _ld_hb_text(content: Any) -> str:
+    """心跳原文归一：去首尾空白 + 去 VS16（emoji 变体选择符）。"""
+    return str(content or "").strip().replace("\ufe0f", "")
+
+
+def _ld_looks_like_heartbeat(text: str) -> bool:
+    """V083：形状像上游心跳（`⏳ … — N 单位`）—— 只用于「认不出也留痕」。"""
+    return bool(_LD_HB_SHAPE_RE.match(str(text or "")))
+
+
+def _ld_hb_match_head(content: Any) -> bool:
+    """V083：结构化心跳判据本体（label/unit 白名单；轮数宽窄交给 `_ld_hb_parse`）。"""
+    return bool(_LD_HB_HEAD_RE.match(_ld_hb_text(content)))
+
 
 def _ld_is_working_heartbeat(content: str,
                             metadata: Optional[Dict[str, Any]] = None) -> bool:
-    """V075：上游长任务心跳（`_run_agent_notify_long_running`）的精确指纹。
+    """V075/V083：上游长任务心跳（`_run_agent_notify_long_running`）的结构化指纹。
 
-    只认 ``_interim_send=True`` + ``_LD_WORKING_PREFIX``；**绝不**用 ``notify``、
-    也绝不把全部 ``_interim_send`` 一刀切 —— inactivity warning、commentary、审批提示
-    都带同一标记，必须保持 v0.7.4 行为。
+    只认 ``_interim_send=True`` + 17 套 locale 的 ``⏳ {label} — {n} {分钟单位}``；
+    **绝不**用 ``notify``，也绝不把全部 ``_interim_send`` 一刀切 —— inactivity warning、
+    commentary、审批提示都带同一标记，必须保持 v0.7.4 行为。
     """
     md = metadata if isinstance(metadata, dict) else {}
     if md.get("_interim_send") is not True:
         return False
-    text = str(content or "").lstrip().replace("\ufe0f", "")
-    return text.startswith(_LD_WORKING_PREFIX)
+    is_head = _ld_hb_match_head(content)
+    if not is_head:
+        text = _ld_hb_text(content)
+        if _ld_looks_like_heartbeat(text):
+            _log_body_diag_once(
+                "hb-unrecognized",
+                "[larkdeck] 未识别的心跳形状：%r", text[:80])
+    return is_head
 
 
 #: V081：上游心跳活动原文 → 归一化阶段的**前缀表**（按顺序取第一条命中）。
@@ -2876,10 +2961,6 @@ _LD_HB_TOOL_PREFIXES = ("executing tool:", "sequential tool running")
 #: 裸工具名（core 的 `current_tool`）形状：单个 ASCII 标识符；sentinel 不算工具。
 _LD_HB_TOOL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.\-]*$")
 _LD_HB_NOT_TOOL = frozenset({"unknown", "none", "n/a", "idle", "ready"})
-#: `⏳ Working — {n} min[ — {rest}]`；`rest` 再分 `iteration N[/M][, {活动}]`。
-_LD_HB_HEAD_RE = re.compile(r"^\s*⏳\ufe0f?\s*Working\s*—\s*(?P<mins>\d+)\s*min(?:ute)?s?"
-                            r"(?:\s*—\s*(?P<rest>.+))?$")
-_LD_HB_ITER_RE = re.compile(r"^iteration\s+(?P<n>\d+)(?:/\d+)?\s*(?:,\s*(?P<rest>.*))?$")
 
 
 def _ld_hb_parse(content: str) -> Optional[Tuple[int, int, str]]:
@@ -2891,9 +2972,11 @@ def _ld_hb_parse(content: str) -> Optional[Tuple[int, int, str]]:
       * ``⏳ Working — 3 min — terminal``                    —— 关掉轮数细节时的裸工具名；
       * ``⏳ Working — 9 min — iteration 5, waiting for …``   —— 默认形态。
 
-    解析失败**不是异常**：调用方退通用短语（:func:`_ld_hb_note`），原文仍进日志。
+    V083（v0.7.24）：label/单位是 17 套 locale 的白名单；轮数认简/繁中文与英文，
+    其它 locale 的轮数**不解析**（活动原文交给 :func:`_ld_hb_phase` 退 ``hb.working``，
+    卡面绝不回显上游原文）。解析失败**不是异常**：调用方退通用短语，原文仍进日志。
     """
-    head = _LD_HB_HEAD_RE.match(str(content or "").strip())
+    head = _LD_HB_HEAD_RE.match(_ld_hb_text(content))
     if not head:
         return None
     try:
@@ -2903,13 +2986,13 @@ def _ld_hb_parse(content: str) -> Optional[Tuple[int, int, str]]:
     rest = str(head.group("rest") or "").strip()
     iteration, activity = 0, rest
     if rest:
-        match = _LD_HB_ITER_RE.match(rest)
-        if match:
+        iter_match = _LD_HB_ITER_RE.match(rest) or _LD_HB_ITER_ZH_RE.match(rest)
+        if iter_match:
             try:
-                iteration = int(match.group("n") or 0)
+                iteration = int(iter_match.group("n") or 0)
             except (TypeError, ValueError):   # pragma: no cover - 同上
                 iteration = 0
-            activity = str(match.group("rest") or "").strip()
+            activity = str(iter_match.group("rest") or "").strip()
         elif rest.lower().startswith("iteration"):
             # 形状变了（`/上限` 之外的写法）：只尽力取轮数，活动**整段丢掉**，
             # 绝不把英文字符串当活动回显到卡面。
@@ -2942,6 +3025,8 @@ def _ld_hb_note(content: str) -> Dict[str, Any]:
     认不出的格式 / 活动退通用短语：卡面**绝不**出现上游英文原文（原文由
     :meth:`_ld_hb_dispatch` 写进日志）。返回 ``{"content": <默认语言>, "i18n_content": …}``，
     :func:`larkdeck.core.cardview.title_with_note` 会**逐语言**合并进面板标题。
+    ⚠️ ``i18n_content`` 只有 ``_i18n.DEFAULT_LOCALES``（中/英）两套；专用心跳卡走 markdown
+    元素、不承载 ``i18n_content`` ⇒ 那里显示的是 ``content``（固定中文）。
     """
     parsed = _ld_hb_parse(content)
     if parsed is None:
@@ -4416,8 +4501,12 @@ class LarkDeckMixin:
         async with self._ld_hb_chat_lock(chat):
             entry = self._ld_hb_card_entry(chat)
             mid = str((entry or ("", 0.0))[0] or "")
+            # V083：卡面用归一化短句（「⏳ 正在执行 terminal · 第 12 轮」），**绝不**把上游
+            # 原文贴上去 —— 原文只进日志（与 `_ld_hb_merge_stream` 同口径；这条是本地化
+            # 心跳的观感边界：中文客户端不该看到 `⏳ Working — 10 min — iteration 12`）。
+            _card_body = str((_ld_hb_note(content) or {}).get("content") or content or "")
             card = self._ld_render_card(
-                chat, content, streaming=False, status="completed", panel=None,
+                chat, _card_body, streaming=False, status="completed", panel=None,
                 footer=None, turn_card=False, status_locked=True)
             # 锁内、发送前重查：等锁期间可能已经 finalize/有新 active 流（在飞竞态）。
             if self._ld_hb_recent_final(chat) or self._ld_any_stream_for_chat(chat):
@@ -4455,7 +4544,8 @@ class LarkDeckMixin:
                                     mid=new_mid)
                     return self._ld_hb_result()
                 self._ld_hb_log(chat, "专用卡新建", mid=new_mid)
-                _log_outbound("card", chat, content, new_mid)
+                # T5-U5：出站留痕必须与卡面一致（上游原文已由 `_ld_hb_dispatch` 记过）。
+                _log_outbound("card", chat, _card_body, new_mid)
                 return self._ld_hb_result()
             self._ld_hb_log(chat, "专用卡新建失败",
                             code=int(getattr(res, "code", 0) or 0))
@@ -4594,6 +4684,33 @@ class LarkDeckMixin:
         _ld_visual_engine()
         _ld_card_status_header_enabled()
         _ld_show_reasoning()
+        # V083（v0.7.24）：ACP 压缩回执是代理注入的**非回合中间消息**（`_interim_send=True`），
+        # 以前会被下面的非回合分支渲染成一张独立卡（真机 `📦 [ACP] Compressed …` 红框）。
+        # 只剥「已知图标 + `[ACP]` + 空格」的整行 marker：marker 之后还有模型旁白就保留旁白；
+        # marker-only（含两枚连排）整条丢弃。`acp_status` 多行报告块整条 fail-open。
+        # 判据必须独立于 `cards`：关掉卡片也不该把回执变成一条纯文本消息。
+        if isinstance(metadata, dict) and metadata.get("_interim_send") is True:
+            _acp_clean, _acp_removed, _acp_block = _ld_strip_acp_notice(content)
+            if _acp_block:
+                _log_body_diag_once(
+                    "acp-status-block",
+                    "[larkdeck] ACP acp_status 报告块 fail-open（chat=%s）",
+                    chat_id)
+            elif _acp_removed:
+                _log_body_diag_once(
+                    "acp-compress-notice",
+                    "[larkdeck] 过滤 ACP 回执（chat=%s 移除=%d 剩余=%r）",
+                    chat_id, _acp_removed, _acp_clean[:60])
+                if not _acp_clean:
+                    return self._ld_hb_result()
+                content = _acp_clean
+            elif "[ACP]" in str(content or ""):
+                # T5-U1②：带 `[ACP]` 但形状没匹配上（未知图标 / `[ACP]` 后缺空格 / 行内引用）
+                # ⇒ 仍 fail-open 照常出卡，只留一条 60s 限流日志，别静默漏网。
+                _log_body_diag_once(
+                    "acp-unmatched",
+                    "[larkdeck] 疑似 ACP 回执未匹配（chat=%s 前置=%r）",
+                    chat_id, str(content).strip()[:40])
         # V075 P0：上游长任务心跳（默认 `⏳ Working — …` + `_interim_send=True`）在
         # 任何 guarded/内容改写之前处理；返回空 message_id，上游永不进入 edit 路径。
         # 这里只处理默认模式；generic 模式、非心跳 interim（告警/commentary）保持原行为。

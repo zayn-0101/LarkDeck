@@ -15178,6 +15178,10 @@ def test_v075_heartbeat_without_active_card_reuses_one_dedicated_card():
         blob = json.dumps(sent[0][1], ensure_ascii=False)
         assert "collapsible_panel" not in blob and "footer" not in blob and "header" not in blob,\
             f"专用心跳卡必须静默：{blob}"
+        # V083：卡面用归一化短句，**绝不**贴上游原文（英文/外文都不上卡）。
+        note = _v075_hb_note(3)["content"]
+        assert note in blob, f"专用卡没走归一化短句：{blob}"
+        assert _v075_heartbeat(3) not in blob, f"上游英文原文不许上专用卡：{blob}"
 
         # 对照：非 Working 的 interim（告警/commentary）仍按 v0.7.4 发一张静默卡。
         assert _run(raw.send("oc_v075ded", "⚠️ No activity for 3 min. Will time out soon.",
@@ -18195,6 +18199,390 @@ def test_v0723_heartbeat_death_goes_through_revive_entry():
         raw._ld_structured_degrade = _orig
         raw._ld_streams.pop(key, None)
         panel.reset()
+
+
+def test_v075_zh_heartbeat_merges_into_active_panel_without_new_card():
+    """V083（v0.7.24）：中文长任务心跳（本地化模板）合入 active 主卡，不新建卡、不碰正文。
+
+    真机噪声：`⏳ 正在处理——10 分钟 — 第 12 轮迭代, terminal` 被当普通 interim 建了中间卡
+    （2026-12-01 19:40 日志 `send 判定 turn=False keys=['_interim_send']`）。这条钉住
+    「17 套 locale 的结构化识别 → 面板标题归一化」这一半；V075 的英文模板用例在下面。
+    """
+    chat, turn = "oc_v083zhhb", "t-zh"
+    raw, calls, target_cls, old_reqs, saved, old_interval = _v41_setup(chat)
+    key = f"{chat}:{turn}"
+    hb = "⏳ 正在处理——10 分钟 — 第 12 轮迭代, terminal"
+    try:
+        assert _run(raw.send_stream_frame("", chat_id=chat, turn_id=turn))
+        assert _run(raw.send_stream_frame("正文", chat_id=chat, turn_id=turn))
+        state = raw._ld_stream_get(key) or {}
+        mid = str(state.get("message_id") or "")
+        assert mid, state
+        create_before = int(calls["create"])
+        patch_before = int(calls["patch"])
+        answer_before = [c for c in calls["content"] if c[0] == cards.CARDKIT_ANSWER_ID]
+        forbidden: list = []
+
+        async def _forbidden(*_a: Any, **_k: Any):
+            forbidden.append((_a, _k))
+            raise AssertionError("本地化心跳不许新建卡")
+
+        raw._ld_send_card = _forbidden          # type: ignore[assignment]
+        res = _run(raw.send(chat, hb, metadata={"_interim_send": True}))
+        assert getattr(res, "success", False) is True, res
+        assert getattr(res, "message_id", None) == "",\
+            "心跳必须返回空 message_id，否则上游下一拍会走 edit_message"
+        assert int(calls["create"]) == create_before, "心跳新建了 CardKit 实体"
+        assert int(calls["patch"]) == patch_before, "心跳整卡 patch 了主卡"
+        assert [c for c in calls["content"] if c[0] == cards.CARDKIT_ANSWER_ID] == answer_before,\
+            "心跳写了 answer 元素"
+        partials = _v075_panel_partials(calls)
+        assert partials, calls["batch"]
+        panel_blob = json.dumps(partials[-1], ensure_ascii=False)
+        note = adapter._ld_hb_note(hb)["content"]
+        assert note == "⏳ 正在执行 terminal · 第 12 轮", note
+        assert note in panel_blob, panel_blob
+        assert "正在处理——" not in panel_blob, "上游中文原文不许上卡面（卡面只用归一化短句）"
+        state2 = raw._ld_stream_get(key) or {}
+        assert state2.get("message_id") == mid
+        hb_node = state2.get("hb_title")
+        assert isinstance(hb_node, dict) and hb_node.get("content") == note, state2
+
+        # 终稿收尾：面板标题不许残留心跳（⏳ 只活在回合中）。
+        assert _run(raw.send_stream_frame("正文完", finalize=True,
+                                          chat_id=chat, turn_id=turn))
+        final_blob = json.dumps(calls["patch_cards"][-1], ensure_ascii=False)
+        assert "⏳ 正在执行" not in final_blob, final_blob
+        assert "⏳ 处理中" not in final_blob, final_blob
+        assert "正文完" in final_blob, final_blob
+        assert not forbidden, forbidden
+    finally:
+        _v41_teardown(raw, target_cls, old_reqs, saved, old_interval, chat)
+
+
+def test_v075_zh_iteration_parse():
+    """V083：简/繁中文轮数（含 `/上限` 形态）要解析成 (分钟, 轮数, 活动)。"""
+    assert adapter._ld_hb_parse(
+        "⏳ 正在处理——12 分钟 — 第 3 轮迭代, terminal") == (12, 3, "terminal")
+    assert adapter._ld_hb_parse(
+        "⏳ 正在处理——12 分钟 — 第 3/50 轮迭代, terminal") == (12, 3, "terminal")
+    assert adapter._ld_hb_parse(
+        "⏳ 處理中 — 7 分鐘 — 第 5 輪, terminal") == (7, 5, "terminal")
+    assert adapter._ld_hb_parse("⏳ 正在处理——10 分钟") == (10, 0, "")
+    # 其它 locale 的轮数**不解析**（活动整段保留 → `_ld_hb_phase` 也认不出 ⇒ hb.working），
+    # 分钟数照拿、卡面退通用短语；代价是连工具名一起丢（T5-U2，别写成「所有语言都支持」）。
+    ja_text = "⏳ 作業中 — 3 分 — イテレーション 12, terminal"
+    ja = adapter._ld_hb_parse(ja_text)
+    assert ja == (3, 0, "イテレーション 12, terminal"), ja
+    # T5-U8：不只断言 parse 元组，还要钉住**卡面**不出现上游外文（_ld_hb_phase 回显就红）。
+    ja_note = adapter._ld_hb_note(ja_text)
+    assert ja_note["content"] == "⏳ 处理中", ja_note
+    assert "イテレーション" not in json.dumps(ja_note, ensure_ascii=False), ja_note
+    assert adapter._ld_hb_note(
+        "⏳ 正在处理——12 分钟 — 第 3 轮迭代, terminal")["content"] == \
+        "⏳ 正在执行 terminal · 第 3 轮"
+
+
+def test_v075_heartbeat_locale_templates_recognized():
+    """V083：17 套 locale 的 `working_heartbeat` 模板都必须被结构化识别。"""
+    pairs = (
+        ("正在处理", "分钟"), ("處理中", "分鐘"), ("作業中", "分"),
+        ("작업 중", "분"), ("Работаю", "мин"), ("Працюю", "хв"),
+        ("يعمل", "دقيقة"), ("Ag obair", "nóim"), ("Al lavoro", "min"),
+        ("Arbeite", "Min."), ("Çalışıyor", "dk"), ("Dolgozom", "perc"),
+        ("En cours", "min"), ("Trabajando", "min"), ("Trabalhando", "min"),
+        ("Working", "min"), ("Werk", "min"),
+    )
+    for label, unit in pairs:
+        text = f"⏳ {label} — 3 {unit}"
+        assert adapter._ld_is_working_heartbeat(text, {"_interim_send": True}), text
+        assert adapter._ld_hb_parse(text) == (3, 0, ""), text
+    # 上游 ko/ja/zh 模板的数字与单位之间**没有空格**：`\s*` 必须容得下。
+    for text in ("⏳ 작업 중 — 12분", "⏳ 作業中 — 5分", "⏳ 正在处理——10分钟"):
+        assert adapter._ld_is_working_heartbeat(text, {"_interim_send": True}), text
+    # 标记三件套缺一不可：没有 `_interim_send` 的真实回答绝不能被当心跳吞掉。
+    assert not adapter._ld_is_working_heartbeat("⏳ Working — 3 min", None)
+    assert not adapter._ld_is_working_heartbeat("⏳ Working — 3 min", {})
+    assert not adapter._ld_is_working_heartbeat("⏳ Working — 3 min",
+                                               {"_interim_send": "true"})
+
+
+def test_v075_heartbeat_rejects_non_minute_unit():
+    """V083：`45%` / `10 s` / `3 minimum` 不是分钟心跳 —— 单位白名单是判据。"""
+    interim = {"_interim_send": True}
+    for text in (
+        "⏳ Working — 45%",
+        "⏳ Working — 10 s",
+        "⏳ Working — 3 minimum",
+        "⏳ Working — min",
+        "⏳ loading model into memory — 45%",
+        # 单位对但 label 不在白名单：这是 V075-44（label 白名单退化）的 red-assert。
+        "⏳ loading model into memory — 3 min",
+    ):
+        assert not adapter._ld_is_working_heartbeat(text, interim), text
+    for text in ("⏳ Working — 3 min", "⏳ Working — 3 分钟",
+                 "⏳ Working — 1 minute", "⏳ Working — 2 mins"):
+        assert adapter._ld_is_working_heartbeat(text, interim), text
+
+
+def test_v075_non_heartbeat_interim_is_not_heartbeat():
+    """V083：`_interim_send` 不是心跳的同义词 —— 告警/commentary/半截文案保持原行为。"""
+    interim = {"_interim_send": True}
+    for text in (
+        "⚠️ No activity for 3 min. Will time out soon.",
+        "📝 commentary: still thinking",
+        "⏳ Loading model into memory",
+        "⏳ Working",
+        "⏳ Working —",
+        "⏳ Working — 3",
+        "续跑：正在处理第 3 轮",
+    ):
+        assert not adapter._ld_is_working_heartbeat(text, interim), text
+    # 真实终稿/通知（无 `_interim_send`）即便长得一模一样也不当心跳。
+    assert not adapter._ld_is_working_heartbeat("⏳ Working — 3 min", {"notify": True})
+    assert not adapter._ld_is_working_heartbeat("⏳ Working — 3 min",
+                                               {"_interim_send": False})
+
+
+def test_v075_unrecognized_heartbeat_shape_logs():
+    """V083：形状像心跳但认不出（上游新增 locale / 改词）必须留一条限流日志。"""
+    saved = dict(adapter._BODY_DIAG_AT)
+    adapter._BODY_DIAG_AT.clear()
+    try:
+        assert not adapter._ld_is_working_heartbeat("⏳ Working — 45%",
+                                                    {"_interim_send": True})
+        assert "hb-unrecognized" in adapter._BODY_DIAG_AT, adapter._BODY_DIAG_AT
+        stamp = adapter._BODY_DIAG_AT["hb-unrecognized"]
+        assert isinstance(stamp, float) and stamp > 0, stamp
+        # 60 秒限流：第二拍只判据、不再覆盖时间戳。
+        assert not adapter._ld_is_working_heartbeat("⏳ Working — 10 s",
+                                                    {"_interim_send": True})
+        assert adapter._BODY_DIAG_AT["hb-unrecognized"] == stamp
+        # 完全不像心跳的 interim（告警/commentary）不许刷这条日志。
+        adapter._BODY_DIAG_AT.clear()
+        assert not adapter._ld_is_working_heartbeat(
+            "⚠️ No activity for 3 min. Will time out soon.", {"_interim_send": True})
+        assert "hb-unrecognized" not in adapter._BODY_DIAG_AT
+        # 认得出的心跳更不许刷。
+        assert adapter._ld_is_working_heartbeat("⏳ Working — 3 min",
+                                               {"_interim_send": True})
+        assert "hb-unrecognized" not in adapter._BODY_DIAG_AT
+    finally:
+        adapter._BODY_DIAG_AT.clear()
+        adapter._BODY_DIAG_AT.update(saved)
+
+
+def _v083_acp_setup(*, cards: bool = True):
+    """T5-U7：ACP 用例统一夹具 —— 配置 / 面板 / 进程指标 / acp-* 限流戳都留还原点。"""
+    saved = {
+        "config": dict(adapter._CONFIG),
+        "diag": {k: v for k, v in adapter._BODY_DIAG_AT.items()
+                 if str(k).startswith("acp-")},
+    }
+    panel.reset()
+    context.reset()
+    for key in [k for k in list(adapter._BODY_DIAG_AT) if str(k).startswith("acp-")]:
+        adapter._BODY_DIAG_AT.pop(key, None)
+    raw = _make()
+    adapter.configure(cards=cards, visual_engine="structured")
+    return raw, saved
+
+
+def _v083_acp_teardown(saved):
+    """见 `_v083_acp_setup`：`acp-*` 键恢复原值（没有就不留），配置/面板/指标一起还原。"""
+    panel.reset()
+    context.reset()
+    for key in [k for k in list(adapter._BODY_DIAG_AT) if str(k).startswith("acp-")]:
+        adapter._BODY_DIAG_AT.pop(key, None)
+    adapter._BODY_DIAG_AT.update(saved["diag"])
+    adapter._CONFIG.clear()
+    adapter._CONFIG.update(saved["config"])
+    adapter._apply_metrics_config()
+
+
+def test_v083_acp_compressed_notice_is_suppressed():
+    """V083（v0.7.24）：billion-context 的 ACP 压缩回执不建卡、不落纯文本。
+
+    真机噪声：`📦 [ACP] Compressed m00001–m00235, … → 2 block(s), ~101663 tokens saved.`
+    单独成了一张带「回复某人」的卡。它是代理注入的**非回合中间消息**（`_interim_send`）。
+    """
+    raw, saved = _v083_acp_setup()
+    try:
+        res = _run(raw.send(
+            "oc_v083acp",
+            "📦 [ACP] Compressed m00001–m00235, m00237–m00241 → 2 block(s), "
+            "~101663 tokens saved.",
+            metadata={"_interim_send": True}))
+        assert getattr(res, "success", False) is True, res
+        assert getattr(res, "message_id", None) == "", "回执被丢弃时必须返回空 mid"
+        assert raw.calls == [], f"ACP 回执既不该建卡也不该落纯文本：{raw.calls}"
+    finally:
+        _v083_acp_teardown(saved)
+
+
+def test_v083_acp_failed_notice_is_suppressed():
+    """V083：`❌ [ACP] … FAILED:` 与其它图标形态同样逐行剥离（失败回执也是回执）。"""
+    raw, saved = _v083_acp_setup()
+    try:
+        for text in (
+            "❌ [ACP] Compression FAILED: context length exceeded",
+            "📤 [ACP] Compressed 1 block(s), 12 tokens saved.",
+            "♻️ [ACP] Compressed 1 block(s), 12 tokens saved.",
+            "🗄️ [ACP] Compressed 1 block(s), 12 tokens saved.",
+            "✂️ [ACP] Compressed 1 block(s), 12 tokens saved.",
+            "🫧 [ACP] Compressed 1 block(s), 12 tokens saved.",
+        ):
+            res = _run(raw.send("oc_v083acpf", text,
+                                metadata={"_interim_send": True}))
+            assert getattr(res, "success", False) is True, (text, res)
+            assert getattr(res, "message_id", None) == "", (text, res)
+        assert raw.calls == [], raw.calls
+    finally:
+        _v083_acp_teardown(saved)
+
+
+def test_v083_acp_icon_variation_selectors_are_all_stripped():
+    """T5-U1：9 个图标逐个带 VS16（`📦️`）也必须剥离 —— 真机复制的 emoji 常带 U+FE0F。"""
+    raw, saved = _v083_acp_setup()
+    try:
+        for icon in ("📦", "📤", "🔍", "📊", "🗄", "♻", "✂", "🫧", "❌"):
+            for marker in (icon, icon + "\ufe0f"):
+                res = _run(raw.send(
+                    "oc_v083vs16",
+                    f"{marker} [ACP] Compressed m00001–m00002 → 1 block(s).",
+                    metadata={"_interim_send": True}))
+                assert getattr(res, "success", False) is True, (marker, res)
+                assert getattr(res, "message_id", None) == "", (marker, res)
+        assert raw.calls == [], f"VS16 形态漏网：{raw.calls}"
+    finally:
+        _v083_acp_teardown(saved)
+
+
+def test_v083_acp_unmatched_shape_logs_and_renders():
+    """T5-U1②：带 `[ACP]` 但形状没匹配上 ⇒ 60s 限流日志 + 仍 fail-open 照常出卡。"""
+    raw, saved = _v083_acp_setup()
+    try:
+        for text in (
+            "📦 [ACP]Compressed m00001–m00002 → 1 block(s).",   # `[ACP]` 后缺空格
+            "🧩 [ACP] Compressed m00001–m00002 → 1 block(s).",  # 未知图标
+            "日志里有一行：📦 [ACP] Compressed …",               # 行内引用，不是行首 marker
+        ):
+            adapter._BODY_DIAG_AT.pop("acp-unmatched", None)
+            res = _run(raw.send("oc_v083unmatched", text,
+                                metadata={"_interim_send": True}))
+            assert getattr(res, "success", False) is True, (text, res)
+            assert getattr(res, "message_id", ""), (text, res)
+            assert "acp-unmatched" in adapter._BODY_DIAG_AT, (text, adapter._BODY_DIAG_AT)
+        assert raw.calls, raw.calls
+    finally:
+        _v083_acp_teardown(saved)
+
+
+def test_v083_acp_without_interim_marker_is_a_turn():
+    """V083：没有 `_interim_send` 的 📦 行是**真实回答**，必须照常建卡（fail-open）。"""
+    raw, saved = _v083_acp_setup()
+    try:
+        res = _run(raw.send(
+            "oc_v083acpt", "📦 [ACP] Compressed m00001–m00002 → 1 block(s)."))
+        assert getattr(res, "success", False) is True, res
+        assert getattr(res, "message_id", ""), res
+        assert len(raw.calls) == 1 and raw.calls[0][0] == "send", raw.calls
+        payload = json.loads(raw.calls[0][2])
+        assert "[ACP]" in json.dumps(payload, ensure_ascii=False),\
+            "真实回答里的 [ACP] 文本被吞了"
+    finally:
+        _v083_acp_teardown(saved)
+
+
+def test_v083_acp_prefix_and_multiline_do_not_swallow_body():
+    """V083：只认「图标 + [ACP] + 空格」的整行 marker —— 同图标旁白/多行正文不许被连坐。"""
+    raw, saved = _v083_acp_setup()
+    try:
+        res = _run(raw.send(
+            "oc_v083acpm",
+            "📦 打包完成，下面是压缩报告。\n"
+            "📦 [ACP] Compressed m00001–m00002 → 1 block(s), 12 tokens saved.\n"
+            "报告正文。",
+            metadata={"_interim_send": True}))
+        assert getattr(res, "success", False) is True, res
+        assert len(raw.calls) == 1 and raw.calls[0][0] == "send", raw.calls
+        blob = json.dumps(json.loads(raw.calls[0][2]), ensure_ascii=False)
+        assert "打包完成" in blob, f"同图标的真实旁白被剥掉了：{blob}"
+        assert "报告正文。" in blob, f"marker 后面的正文被吞掉了：{blob}"
+        assert "[ACP]" not in blob, f"marker 行没剥干净：{blob}"
+    finally:
+        _v083_acp_teardown(saved)
+
+
+def test_v083_acp_two_markers_in_one_message_are_both_dropped():
+    """V083：一条消息里连排两枚 marker（`markers.join("\\n")`）必须整条丢弃。"""
+    raw, saved = _v083_acp_setup()
+    try:
+        res = _run(raw.send(
+            "oc_v083acp2",
+            "📦 [ACP] Compressed m00001–m00002 → 1 block(s), 12 tokens saved.\n"
+            "♻️ [ACP] Compressed m00003–m00004 → 1 block(s), 34 tokens saved.",
+            metadata={"_interim_send": True}))
+        assert getattr(res, "success", False) is True, res
+        assert getattr(res, "message_id", None) == "", res
+        assert raw.calls == [], raw.calls
+    finally:
+        _v083_acp_teardown(saved)
+
+
+def test_v083_acp_status_block_is_fail_open():
+    """V083/T5-U6：`📊 [ACP] acp_status result…` 是**多行报告**，整条 fail-open（含同行变体）。"""
+    raw, saved = _v083_acp_setup()
+    try:
+        variants = (
+            "📊 [ACP] acp_status result:\nblocks: 3\nsaved: 12k tokens",
+            # 真机还会出现同行带内容的变体：只认精确整行会把整条报告吞掉。
+            "📊 [ACP] acp_status result: blocks: 3",
+            "📊️ [ACP] acp_status result:\nblocks: 3",
+        )
+        for report in variants:
+            res = _run(raw.send("oc_v083status", report,
+                                metadata={"_interim_send": True}))
+            assert getattr(res, "success", False) is True, (report, res)
+            assert len(raw.calls) == 1 and raw.calls[0][0] == "send", (report, raw.calls)
+            blob = json.dumps(json.loads(raw.calls[0][2]), ensure_ascii=False)
+            assert "acp_status result" in blob, f"报告头被剥掉了：{blob}"
+            assert "blocks: 3" in blob, f"报告体被剥掉了：{blob}"
+            raw.calls.clear()
+    finally:
+        _v083_acp_teardown(saved)
+
+
+def test_v083_acp_status_block_fail_open_with_marker_before():
+    """T5-U9：📦 marker 行在前、status 块在后 ⇒ 整条原文保留（含 marker 行）。"""
+    raw, saved = _v083_acp_setup()
+    try:
+        content = ("📦 [ACP] Compressed m00001–m00002 → 1 block(s), 12 tokens saved.\n"
+                   "📊 [ACP] acp_status result:\n"
+                   "blocks: 3")
+        res = _run(raw.send("oc_v083status2", content,
+                            metadata={"_interim_send": True}))
+        assert getattr(res, "success", False) is True, res
+        assert len(raw.calls) == 1 and raw.calls[0][0] == "send", raw.calls
+        blob = json.dumps(json.loads(raw.calls[0][2]), ensure_ascii=False)
+        assert "[ACP] Compressed" in blob, f"marker 行被吞了：{blob}"
+        assert "acp_status result" in blob and "blocks: 3" in blob, blob
+    finally:
+        _v083_acp_teardown(saved)
+
+
+def test_v083_acp_dropped_even_when_cards_disabled():
+    """V083：`cards=false` 时 ACP 回执也不许变成一条纯文本消息（判据独立于卡片开关）。"""
+    raw, saved = _v083_acp_setup(cards=False)
+    try:
+        res = _run(raw.send(
+            "oc_v083acpnc", "📦 [ACP] Compressed m00001–m00002 → 1 block(s).",
+            metadata={"_interim_send": True}))
+        assert getattr(res, "success", False) is True, res
+        assert getattr(res, "message_id", None) == "", res
+        assert raw.calls == [], f"cards=false 时 ACP 回执被当成正文发了：{raw.calls}"
+    finally:
+        _v083_acp_teardown(saved)
 
 
 def main() -> int:    # `--only <子串>`：只跑名字里含该子串的用例。**专供变异判读**（审计 A：单条变异 idle 28s、
