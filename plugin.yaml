@@ -1,14 +1,21 @@
 name: larkdeck
 label: LarkDeck — Feishu streaming cards
 kind: platform
-version: 0.7.24
+version: 0.7.25
+manifest_version: 2
+requires_plugins:
+  - id: feishu
+    version_range: ">=2.0.1"
+requires_hermes: ">=0.21.1"
 description: >
-  Streaming Feishu / Lark cards for Hermes Agent. Shadows the built-in `feishu`
-  platform adapter (registry last-writer-wins) and subclasses it, replacing the
-  plain-text reply path with a card renderer: one card streams from the first
-  token through the final answer, with a collapsible reasoning + tool panel
-  (a `💭 Thought · 🛠️ Tools` panel summary; status, elapsed and model
-  in the footer), per-turn status colors on
+  Streaming Feishu / Lark cards for Hermes Agent. Loads after the official
+  `feishu` platform, replaces its registry entry (registry last-writer-wins),
+  and subclasses the official adapter. On Hermes 1.0+ this means the official
+  Feishu plugin 2.x; older Hermes releases keep using their bundled adapter.
+  LarkDeck replaces the plain-text reply path with a card renderer: one card
+  streams from the first token through the final answer, with a collapsible
+  reasoning + tool panel (a `💭 Thought · 🛠️ Tools` panel summary; status,
+  elapsed and model in the footer), per-turn status colors on
   the panel border (green = done, red = failed, yellow = stopped), default
   coloured tool status words and a compact 12px panel/footer text profile,
   interactive
@@ -19,8 +26,8 @@ description: >
   headings are fixed Chinese defaults. Only plain_text/i18n nodes follow the
   client language.
 
-  No Hermes source file is modified and no monkeypatching is used, so a Hermes
-  upgrade never requires reinstalling or re-patching this plugin.
+  No Hermes source file is modified and no monkeypatching is used. Runtime
+  capability probes keep unsupported card paths on the official adapter.
 author: zayn-0101
 license: MIT
 homepage: https://github.com/zayn-0101/LarkDeck

@@ -1307,8 +1307,40 @@ MUTATIONS = [
     # 为什么这八条值得单列：审计自造变异实测它们**撤掉后四门禁全绿** —— 也就是说
     # 代码里那几行「声明了纪律」的语句，当时一条门禁都没看着（`docs/internal/lessons.md` 推论 6）。
     ("R8-7-撤掉未授权用户的拦截（群里任何人都能替你答澄清）", "core/adapter.py",
-     '        if not self._is_interactive_operator_authorized(open_id):',
+     '        if not _compat.operator_authorized(\n'
+     '                self, open_id=open_id, user_id=user_id, union_id=union_id,\n'
+     '                chat_id=_event_chat_id(event)):',
      '        if False:',
+     "test_units"),
+    # ---- AH：Hermes 1.0 / Feishu 2.x 升级适配 ---------------------------------- #
+    ("AH-1-新版 Feishu 缺旧授权方法仍被当成点击链路断链", "core/compat.py",
+     '        and not (n == LEGACY_OPERATOR_AUTH_ATTR and auth_backend == "feishu-authz")',
+     '        and not False',
+     "test_units"),
+    ("AH-2-新版 cards.authz 已授权仍被拒绝", "core/compat.py",
+     '        return bool(checker(\n'
+     '            adapter, str(open_id or ""), user_id=str(user_id or ""),\n'
+     '            union_id=str(union_id or ""), chat_id=str(chat_id or ""),\n'
+     '        ))',
+     '        return False',
+     "test_units"),
+    ("AH-3-新版授权接口异常时放行（fail-open 会误放行点击）", "core/compat.py",
+     '    except Exception:\n'
+     '        logger.debug("[larkdeck] 新版 Feishu 点击授权接口异常，按未授权处理", exc_info=True)\n'
+     '        return False',
+     '    except Exception:\n'
+     '        logger.debug("[larkdeck] 新版 Feishu 点击授权接口异常，按未授权处理", exc_info=True)\n'
+     '        return True',
+     "test_units"),
+    ("AH-4-版本探测退回旧 dist metadata（自检把 1.0.3 报成 0.21.4）",
+     "core/compat.py",
+     '    for getter in (_version_cli, _version_constants, _version_module, _version_metadata):',
+     '    for getter in (_version_metadata, _version_constants, _version_module, _version_cli):',
+     "test_units"),
+    ("AH-5-清单删掉 Feishu 插件依赖（1.0 可能先加载 LarkDeck，找不到工厂）",
+     "plugin.yaml",
+     'requires_plugins:\n  - id: feishu\n    version_range: ">=2.0.1"\n',
+     '',
      "test_units"),
     ("R8-8-空提交（mode=none）重回完全静默（本项目头号失败模式）", "core/adapter.py",
      '            return self._ld_toast_or_noop(kind="error", text_key="clarify.toast_empty")',
@@ -3116,14 +3148,8 @@ MUTATIONS = [
      '                return None',
      'test_units'),
     ('V073-2c-回合侧被误杀（真回合丢 ✅）', 'core/adapter.py',
-     '            # Design D（v0.7.3）：非回合消息**整段不渲染页脚**；默认 False 是\n'
-     '            # fail-closed —— 不确定就静默，绝不抄 panel 快照里的上一个回合状态。\n'
-     '            if not turn_card:\n'
-     '                return None',
-     '            # Design D（v0.7.3）：非回合消息**整段不渲染页脚**；默认 False 是\n'
-     '            # fail-closed —— 不确定就静默，绝不抄 panel 快照里的上一个回合状态。\n'
-     '            if turn_card:  # V073-2c mutated\n'
-     '                return None',
+     '            status = default_status            # processing/缺失 ⇒ 收尾 default，绝不脑补',
+     '            status = ""  # V073-2c mutated：收尾竞态时真回合也丢 ✅',
      'test_units'),
     ('V073-2d-非回合卡留下空 footer 元素', 'core/adapter.py',
      '                    view.footer_enabled = False\n'

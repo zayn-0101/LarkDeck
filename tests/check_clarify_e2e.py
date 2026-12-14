@@ -30,6 +30,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_INSTALL = Path.home() / ".hermes" / "hermes-agent"
+_SOURCE_HERMES_HOME = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+DEFAULT_FEISHU_PLUGIN = (_SOURCE_HERMES_HOME / "plugins" / "feishu").resolve()
 
 _INNER = r'''
 import asyncio
@@ -78,6 +80,16 @@ async def _fake_send(*, chat_id, msg_type, payload, reply_to, metadata):
 
 adapter._feishu_send_with_retry = _fake_send
 adapter._client = object()          # 过掉 send_clarify 的 client 门禁
+# Hermes 1.0 的 cards.authz 先检查 Feishu 管理员 / 群用户名单。测试里的点击者
+# 在真实配置下不会天然获授权，所以显式把他放进适配器自己的授权集合；旧版适配器
+# 没有这些属性时忽略即可。
+for _allowed_attr in ("_admins", "_allowed_group_users"):
+    try:
+        _allowed = set(getattr(adapter, _allowed_attr, set()) or ())
+        _allowed.add("ou_zayn")
+        setattr(adapter, _allowed_attr, _allowed)
+    except Exception:
+        pass
 
 from tools import clarify_gateway as cg  # noqa: E402
 
@@ -452,8 +464,15 @@ def main() -> int:
         home = Path(tmp) / "home"
         (home / "plugins").mkdir(parents=True)
         (home / "plugins" / "larkdeck").symlink_to(REPO, target_is_directory=True)
+        enabled = ["larkdeck"]
+        if (DEFAULT_FEISHU_PLUGIN / "plugin.yaml").is_file():
+            (home / "plugins" / "feishu").symlink_to(
+                DEFAULT_FEISHU_PLUGIN, target_is_directory=True)
+            enabled.insert(0, "feishu")
         (home / "config.yaml").write_text(
-            "plugins:\n  enabled:\n    - larkdeck\n", encoding="utf-8"
+            "plugins:\n  enabled:\n"
+            + "".join(f"    - {name}\n" for name in enabled),
+            encoding="utf-8",
         )
         env = dict(os.environ)
         env["HERMES_HOME"] = str(home)

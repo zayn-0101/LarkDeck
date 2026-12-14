@@ -10,13 +10,21 @@
 - **修复**：优先 `./install.sh --copy --fix-shadow` —— 它把「会遮蔽本次安装的同名目录」自动搬到 `${HERMES_HOME:-$HOME/.hermes}/plugin-backups/`（**只 `mv`、不删除**，认不出名字的目录它不会碰）；也可以手动 `mkdir -p "${HERMES_HOME:-$HOME/.hermes}/plugin-backups" && mv "${HERMES_HOME:-$HOME/.hermes}/plugins/<同名目录>" "${HERMES_HOME:-$HOME/.hermes}/plugin-backups/"`。手动搬完**必须重跑 `./install.sh --copy`**（`mv` 只是搬走旧目录，不会替你安装新版；同秒重复执行会嵌套出新目录，别连按）。然后 `hermes gateway restart`，再按上面的排查确认版本。
 - **预防**：任何备份、回滚、卸载都**只往 `plugins/` 之外放**（`~/.hermes/plugin-backups/`）；`install.sh` 发现会赢的同名目录时会拒绝安装并提示。
 
-## 插件加载超时 / 飞书退回纯文本
+## Hermes 1.0 升级后澄清卡点击无效 / 授权报错
+
+- **症状**：普通飞书消息和卡片仍能收发，但点澄清卡的选项、提交或按钮后没有结果；日志里可能只有授权失败或点击回调异常，没有卡片渲染错误。
+- **根因**：Hermes 1.0 / 官方 Feishu 2.x 删除了适配器上的 `_is_interactive_operator_authorized()`，改用 `hermes_plugins.feishu.cards.authz.is_operator_authorized()`。v0.7.24 及更早仍调用旧方法，因此点击授权阶段会断。
+- **排查**：运行 `hermes --version` 和 `hermes plugins list | grep -E '^(feishu|larkdeck)|feishu|larkdeck'`；`/larkdeck status --detail` 的版本应为 `0.7.25`。日志里搜 `未授权的澄清点击`、`点击授权接口异常` 或 `clarify 点击`。确认 Hermes 1.0+ 的 `plugins.enabled` 同时包含 `feishu` 与 `larkdeck`。
+- **修复**：升级 LarkDeck 到 `v0.7.25`，确认两个插件都已启用，然后 `hermes gateway restart`。重新发一张澄清卡再点；旧卡不保证能接上新进程里的等待状态。
+- **预防**：Hermes 1.0+ 不要只启用 `larkdeck`。新版授权接口缺失或抛异常时，LarkDeck 会按**未授权**拒绝点击，不会为了“先能用”而放行；也不要通过改 Hermes 源码或 monkeypatch 绕过。
+
+## 插件加载超时 / 找不到官方 Feishu / 飞书退回纯文本
 
 - **症状**：启动日志有 `[larkdeck] 启动自检失败` 或插件加载超时；所有回复都是官方纯文本，没有卡片。
-- **根因**：多发生在旧版插件配 Hermes 0.21.4：插件的平台注册与 Hermes 延迟平台加载互等，直到插件加载超时；也可能是官方 `feishu` 平台没启用或被其他插件抢占。
-- **排查**：`hermes --version`；`grep '\[larkdeck\]' ~/.hermes/logs/agent.log | tail`；确认官方 `feishu` 平台可用（凭据已配置），且没有另一个改源码或抢占 `feishu` 的插件共存。
-- **修复**：升级 LarkDeck 到当前版本并 `hermes gateway restart`；去掉 `plugins.load_timeout_seconds: 0` 之类的绕过配置；确保官方飞书平台启用。
-- **预防**：跟随当前发布版本；不要在 Hermes 0.21.4+ 上跑旧版插件；一次只装一种飞书卡片方案。
+- **根因**：可能是旧版插件配 Hermes 0.21.4 的延迟平台加载；Hermes 1.0+ 则通常是官方 `feishu` 插件没启用，或者另一个插件抢占了同名平台。LarkDeck 的 `requires_plugins` 只负责**排序**，不会替用户启用 Feishu。
+- **排查**：`hermes --version`；`hermes plugins list | grep -E 'feishu|larkdeck'`；`grep '\[larkdeck\]' ~/.hermes/logs/agent.log | tail`。确认凭据已配置，并检查日志里是 `没有找到官方 'feishu' 适配器工厂`、加载超时，还是接口能力不足。
+- **修复**：升级 LarkDeck 到当前版本；Hermes 1.0+ 在 `plugins.enabled` 加入 `feishu` 和 `larkdeck`；0.21–0.23 使用内置 Feishu，只启用 `larkdeck`。最后重启网关。不要用 `plugins.load_timeout_seconds: 0` 绕过加载失败。
+- **预防**：跟随当前发布版本；升级 Hermes 1.0 时先确认官方 Feishu 插件可用；一次只装一种飞书卡片方案。
 
 ## 卡片不更新
 
@@ -31,8 +39,8 @@
 
 - **症状**：完整回答已经出现，聊天里还留着一张「⏳ 正在处理——N 分钟 — 第 N 轮迭代, …」的独立卡（中文、繁体或其它语言都可能）；它不会更新，也不消失。
 - **根因**：v0.7.24 之前，长任务心跳只会识别英文 `⏳ Working — `。其它语言的心跳落进 `send()` 的非回合分支，被当成一条普通中间消息建卡；同一时刻结构化主卡还活着，正确行为应是只把状态写进主卡面板标题。若当时确实没有 active 主卡，则会出现**专用静默卡**——那是设计内的兜底，不是这条 bug。
-- **排查**：`grep '上游心跳原文' ~/.hermes/logs/agent.log | tail` 看上游实际文案；`grep '未识别的心跳形状' ~/.hermes/logs/agent.log | tail`（60 秒限流）看是否被白名单漏掉；`/larkdeck status` 首行版本应为 `0.7.24`。
-- **修复**：升级到 `v0.7.24` 并重启网关。已有旧卡不会被追溯删除；升级后新回合里，有 active 主卡时不应再新建这类卡（无 active 主卡时的专用卡除外）。
+- **排查**：`grep '上游心跳原文' ~/.hermes/logs/agent.log | tail` 看上游实际文案；`grep '未识别的心跳形状' ~/.hermes/logs/agent.log | tail`（60 秒限流）看是否被白名单漏掉；`/larkdeck status` 首行版本应为 `0.7.24` 或更高。
+- **修复**：升级到 `v0.7.24+` 并重启网关。已有旧卡不会被追溯删除；升级后新回合里，有 active 主卡时不应再新建这类卡（无 active 主卡时的专用卡除外）。
 - **预防/限制**：本版识别 17 套 locale 的 label 与分钟单位，但轮数与活动名只解析简体中文、繁体中文与英文；其它语言只显示通用「⏳ 处理中」。上游改词或新增 locale 会退化成普通中间卡并留限流日志。`generic` 模式心跳仍不识别。没有 active 主卡时专用卡仍会出现（`unified_panel=false` 也不抑制它）：卡面固定中文、不含已运行时长，且不会 patch 成「✅ 已完成」、不会删除。
 
 ## 聊天里出现 `📦 [ACP]` 压缩回执卡
@@ -40,7 +48,7 @@
 - **症状**：回答旁边或下方多出一张只有 `📦 [ACP] Compressed …` 的卡，有时还带引用回复；内容与这轮回答无关。
 - **根因**：billion-context 一类代理在压缩上下文后注入回执 marker，作为 `_interim_send=True` 的非回合中间消息发送。v0.7.24 之前，`send()` 会把这类中间消息渲染成独立卡。
 - **排查**：`grep '过滤 ACP 回执' ~/.hermes/logs/agent.log | tail` 看是否已剥离；`grep '疑似 ACP 回执未匹配' ~/.hermes/logs/agent.log | tail`（60 秒限流）看是否形状没命中；`grep 'ACP acp_status 报告块 fail-open' ~/.hermes/logs/agent.log | tail` 看是否是多行报告块。
-- **修复**：升级到 `v0.7.24` 并重启网关。只有回执的消息不再出现；回执后带模型旁白的消息保留旁白。`📊 [ACP] acp_status` 多行报告块、未识别的回执形状仍会照常成卡（fail-open），不会被静默吞掉。
+- **修复**：升级到 `v0.7.24+` 并重启网关。只有回执的消息不再出现；回执后带模型旁白的消息保留旁白。`📊 [ACP] acp_status` 多行报告块、未识别的回执形状仍会照常成卡（fail-open），不会被静默吞掉。
 - **预防/限制**：剥离只作用于 `_interim_send` 的中间消息，只删「行首图标 + `[ACP]` + 空格」的整行 marker，不按裸 `[ACP]` 子串吞；中间消息里整行同形的引用文本（例如代码围栏中的一行）可能被一并删掉，最终回答不受影响。
 
 ## 长回合（>10 分钟）后面板被「拍平」/ 子面板消失

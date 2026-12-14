@@ -38,6 +38,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_INSTALL = Path.home() / ".hermes" / "hermes-agent"
+_SOURCE_HERMES_HOME = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+DEFAULT_FEISHU_PLUGIN = (_SOURCE_HERMES_HOME / "plugins" / "feishu").resolve()
 
 _INNER = r'''
 import json
@@ -540,6 +542,15 @@ else:
             _consumer._think_buffer = ""
             _consumer._use_native_streaming = True   # 工具进度覆盖层只在 native 下存在
 
+            import inspect as _inspect                                   # noqa: E402
+
+            def _compose_current() -> str:
+                """调用核心当前版本的合成器，同时兼容 0.21 的对象状态签名。"""
+                _method = _consumer._compose_frame_content
+                if len(_inspect.signature(_method).parameters) == 0:
+                    return _method()
+                return _method(_consumer._accumulated)
+
             _host = _DeliveryHost()
             _host.stream_delta_callback = _consumer.on_delta  # ← `gateway/stream_consumer.py:101` 的原话
 
@@ -585,7 +596,7 @@ else:
             # ⚠️ 断言用**整条相等**（审计低-2：以前只 `startswith(累积 + 分隔符)`，尾巴一个字节
             # 都没钉住 —— 往分隔符后面拼任意垃圾照样通过，而那正是这一格宣称要守的「形状」）。
             _consumer._tool_progress_lines = ['⚙️ terminal: "ls -la"']
-            _frame = _consumer._compose_frame_content()
+            _frame = _compose_current()
             _expect = _our_acc + "\n\n---\n" + "\n".join(_consumer._tool_progress_lines)
             _stripped = _adapter_mod._strip_core_progress(_frame, _our_acc, True, True, finalize=False)
             print(f"前提核对：核心合成的帧（真实实现） = {_frame!r}")
@@ -602,7 +613,7 @@ else:
             # 空累积形态（真机截图 2026-09-18）：模型还没写正文时核心只发进度块，
             # 合成式不会留下分隔符；插件必须按运行中工具形状剥成空，而不是画进答案。
             _consumer._accumulated = ""
-            _empty_frame = _consumer._compose_frame_content()
+            _empty_frame = _compose_current()
             _empty_expect = "\n".join(_consumer._tool_progress_lines)
             _empty_stripped = _adapter_mod._strip_core_progress(
                 _empty_frame, "", True, True, finalize=False, tools=["terminal"])
@@ -663,7 +674,7 @@ else:
                     f"核心 terminal 进度块没生成出来（构造无效）：{_term_line!r}")
             else:
                 _consumer._tool_progress_lines = [_web_line, _term_line]
-                _multi_frame = _consumer._compose_frame_content()
+                _multi_frame = _compose_current()
                 _multi_expect = "\n".join([_web_line, _term_line])
                 _multi_stripped = _adapter_mod._strip_core_progress(
                     _multi_frame, "", True, True, finalize=False,
@@ -1016,7 +1027,11 @@ def _run(install: Path, python: Path, enabled: bool) -> tuple[int, str]:
         home = Path(tmp) / "home"
         (home / "plugins").mkdir(parents=True)
         (home / "plugins" / "larkdeck").symlink_to(REPO, target_is_directory=True)
-        enabled_yaml = "    - larkdeck\n" if enabled else ""
+        if (DEFAULT_FEISHU_PLUGIN / "plugin.yaml").is_file():
+            (home / "plugins" / "feishu").symlink_to(
+                DEFAULT_FEISHU_PLUGIN, target_is_directory=True)
+        enabled_names = (["feishu", "larkdeck"] if enabled else [])
+        enabled_yaml = "".join(f"    - {name}\n" for name in enabled_names)
         (home / "config.yaml").write_text(
             "plugins:\n"
             "  enabled:\n"

@@ -6,8 +6,8 @@
 > Feishu CardKit 2.0, with no Hermes source patches. The main reply streams in its card; long
 > answers continue in follow-up cards, and clarify prompts use separate interactive cards.
 
-[![version](https://img.shields.io/badge/version-0.7.24-blue.svg)](https://github.com/zayn-0101/LarkDeck/releases)
-[![AH (Hermes Agent) 0.21.x](https://img.shields.io/badge/AH-0.21.x-blueviolet.svg)](https://github.com/NousResearch/hermes-agent)
+[![version](https://img.shields.io/badge/version-0.7.25-blue.svg)](https://github.com/zayn-0101/LarkDeck/releases)
+[![AH (Hermes Agent) 1.0.x](https://img.shields.io/badge/AH-1.0.x-blueviolet.svg)](https://github.com/NousResearch/hermes-agent)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [中文](README.md) | [English](README.en.md)
@@ -31,7 +31,7 @@
 
 ## Quick start
 
-Prerequisites: Hermes Agent 0.21.x running, with Feishu / Lark app credentials (see the [installation guide](docs/guide/installation.md)).
+Prerequisites: Hermes Agent 0.21.1+ running, with Feishu / Lark app credentials (see the [installation guide](docs/guide/installation.md)). Hermes 1.0+ also requires the official `feishu` plugin 2.0.1+ installed with Hermes to be enabled; Hermes 0.21.1–0.23.x uses the built-in Feishu adapter and does not need that extra row.
 
 ```bash
 git clone https://github.com/zayn-0101/LarkDeck.git larkdeck
@@ -44,6 +44,7 @@ Enable the plugin in `~/.hermes/config.yaml`:
 ```yaml
 plugins:
   enabled:
+    - feishu       # Hermes 1.0+; omit on 0.21–0.23
     - larkdeck
 ```
 
@@ -92,7 +93,8 @@ See [Commands](docs/guide/commands.md).
 
 ## Compatibility and limits
 
-- **Environment**: Hermes Agent 0.21.x (verified on 0.21.1 / 0.21.4), with the official `feishu` platform available in the same process; cannot coexist with plugins that also take over the same `feishu` platform or patch Hermes source.
+- **Environment**: Hermes Agent 0.21.1+ (verified on 0.21.1, 0.21.4 and 1.0.3). Hermes 1.0+ ships Feishu as an official plugin; LarkDeck's manifest loads `feishu` 2.0.1+ before taking over the same platform name. Hermes 0.21–0.23 continues to use the built-in Feishu adapter. It cannot coexist with plugins that also take over `feishu` or patch Hermes source.
+- **Clarify clicks (v0.7.25)**: Hermes 1.0 / Feishu 2.x moved click authorization to `cards.authz.is_operator_authorized`. LarkDeck selects the legacy method or the new entry from the live adapter; if neither exists or authorization raises, the click is denied rather than leaking button data into a synthetic message. Ordinary card failures still fail open to the official adapter.
 - **Fallback and client differences**: cards are an enhancement. When card updates cannot continue,
   send/edit operations return to Hermes' official implementation; when the element channel expires
   (~10 min) it first revives the same card with a structured whole-card patch, and only degrades to

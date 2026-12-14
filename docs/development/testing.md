@@ -43,7 +43,7 @@ $PY tests/run_fast.py --full     # 9 步门禁
 | 4 | `$PY tests/mutate_check.py --preflight` | 变异清单的锚点对账：每条原文在目标文件里恰好出现一次。0.1 秒级，**不是**变异验证本体。 | `全部锚点存在且唯一` |
 | 5 | `$PY tests/check_override.py` | 真 Hermes 插件加载器：临时 `HERMES_HOME` 里注册 larkdeck，确认 `feishu` 解析到 LarkDeck 工厂；同时验证配置桥接与 entry 字段透传。 | `OVERRIDE OK` |
 | 6 | `$PY tests/check_hooks.py` | 真钩子派发器：八个观察钩子都被登记；真实载荷能流进面板 / 页脚数据层；`pre_tool_call` 返回值全是 `None`；不启用插件时对照组为空。 | `HOOKS OK` |
-| 7 | `$PY tests/check_clarify_e2e.py` | 从平台注册表取**真实内置适配器类**做澄清端到端：发送 → 点击 → 真 waiter 解除阻塞；1.0 / 2.0 方言各自成立、回填同方言。全程不连飞书。 | `CLARIFY E2E OK` |
+| 7 | `$PY tests/check_clarify_e2e.py` | 从平台注册表取**真实父类适配器类**做澄清端到端：发送 → 点击 → 真 waiter 解除阻塞；1.0 / 2.0 方言各自成立、回填同方言。全程不连飞书。 | `CLARIFY E2E OK` |
 | 8 | `$PY tests/check_cardview.py` | 视觉 golden：token / 状态色 / 图标 / 工具名表的字面量断言，实体卡元素顺序与 content 逐字 round-trip，结构化元素树 golden。 | `CARDVIEW OK` |
 | 9 | `$PY tests/check_cls_alignment.py --require` | 交叉门禁：直接解析 CLS 源码里的 `_TOOL_DESCRIPTORS`，和生产图标别名表逐条、按顺序比对；本地扩展必须确实不在 CLS 表内。CLS 仓库缺席时 `--require` 直接 FAIL。 | `CLS ALIGN OK` |
 

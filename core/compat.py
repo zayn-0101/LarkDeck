@@ -6,7 +6,7 @@
   * 任何 Hermes 私有属性名只在本文件出现，方便升级时一处修。
 
 为什么需要它：Mac 与 NAS 两处 Hermes 版本可能不同（NAS 是镜像内固定版本），
-加上 Hermes 主体升级会移动内部实现，所以「内置适配器还认不认这些钩子」必须在
+加上 Hermes 主体升级会移动内部实现，所以「父类适配器还认不认这些钩子」必须在
 运行时问，而不是在代码里假定。
 """
 
@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("larkdeck.compat")
 
-# 内置 FeishuAdapter 上、LarkDeck 直接复用的私有/受保护接口。
+# 父类 FeishuAdapter 上、LarkDeck 直接复用的私有/受保护接口。
 # 任一缺失 = 覆盖层无法安全接管，必须显式告警而不是静默降级。
 REQUIRED_ADAPTER_ATTRS: Tuple[str, ...] = (
     "_feishu_send_with_retry",       # 发送原语（带重试 / 限流处理）
@@ -29,18 +29,22 @@ REQUIRED_ADAPTER_ATTRS: Tuple[str, ...] = (
     "_run_blocking",                 # 把阻塞 SDK 调用丢到适配器线程池
 )
 
-# 缺少也不致命：有则用、无则退回内置实现。
+# 缺少也不致命：有则用、无则退回父类实现。
 OPTIONAL_ADAPTER_ATTRS: Tuple[str, ...] = (
     "edit_message",
 )
 
-# 卡片点击路径复用的内置适配器私有接口。缺了不致命（点击回落给内置实现），
+# 卡片点击路径复用的父类适配器私有接口。缺了不致命（点击回落给父类实现），
 # 但澄清按钮会静默失灵 —— 探测上报，不阻断卡片加载。
 # 注意 ``_on_card_action_trigger`` 在列表内：它是本插件**覆盖并 super() 调用**的那个方法，
-# 内置哪天改名/移除，点击链路就整条失效（且 super() 会抛），必须在同一处登记。
+# 父类哪天改名/移除，点击链路就整条失效（且 super() 会抛），必须在同一处登记。
+LEGACY_OPERATOR_AUTH_ATTR = "_is_interactive_operator_authorized"
+NEW_OPERATOR_AUTH_MODULE_SUFFIX = ".cards.authz"
+NEW_OPERATOR_AUTH_FUNC = "is_operator_authorized"
+
 CALLBACK_ADAPTER_ATTRS: Tuple[str, ...] = (
     "_on_card_action_trigger",              # 点击入口（本插件覆盖它，并把非自己的点击交回）
-    "_is_interactive_operator_authorized",  # 点击人是否获授权
+    LEGACY_OPERATOR_AUTH_ATTR,              # 旧版点击人授权；新版由 cards.authz 替代
     "_loop_accepts_callbacks",              # loop 是否已就绪
     "_get_cached_sender_name",              # open_id -> 显示名
     "_card_response",                       # 卡片回调响应构造
@@ -233,7 +237,7 @@ def hermes_stream_reasoning_deltas_enabled() -> Optional[bool]:
 
 def hermes_version() -> str:
     """尽力拿到 Hermes 版本号；拿不到返回 ``"unknown"``。"""
-    for getter in (_version_metadata, _version_constants, _version_module):
+    for getter in (_version_cli, _version_constants, _version_module, _version_metadata):
         try:
             v = getter()
             if v:
@@ -241,6 +245,17 @@ def hermes_version() -> str:
         except Exception:  # pragma: no cover - 纯兜底
             continue
     return "unknown"
+
+
+def _version_cli() -> Optional[str]:
+    """运行中 CLI 的版本；Hermes 1.0 起这里比 dist metadata 更新。"""
+    import hermes_cli  # type: ignore
+
+    for attr in ("__version__", "VERSION", "HERMES_VERSION"):
+        v = getattr(hermes_cli, attr, None)
+        if v:
+            return str(v)
+    return None
 
 
 def _version_metadata() -> Optional[str]:
@@ -280,9 +295,9 @@ def _version_module() -> Optional[str]:
 
 
 def probe_adapter_class(cls: type) -> Tuple[bool, List[str]]:
-    """检查 ``cls``（内置 FeishuAdapter）是否具备 LarkDeck 依赖的接口。
+    """检查 ``cls``（父类 FeishuAdapter）是否具备 LarkDeck 依赖的接口。
 
-    返回 ``(ok, missing)``：``ok`` 为 False 表示必须放弃覆盖、让内置适配器原样工作。
+    返回 ``(ok, missing)``：``ok`` 为 False 表示必须放弃覆盖、让父类适配器原样工作。
     """
     missing = [name for name in REQUIRED_ADAPTER_ATTRS if not _has(cls, name)]
     return (not missing), missing
@@ -366,7 +381,12 @@ def probe_report(cls: Optional[type]) -> Dict[str, Any]:
     report["ok"] = ok
     report["missing_required"] = missing
     report["missing_optional"] = [n for n in OPTIONAL_ADAPTER_ATTRS if not _has(cls, n)]
-    report["missing_callback"] = [n for n in CALLBACK_ADAPTER_ATTRS if not _has(cls, n)]
+    auth_backend = operator_auth_backend(cls)
+    report["missing_callback"] = [
+        n for n in CALLBACK_ADAPTER_ATTRS
+        if not _has(cls, n)
+        and not (n == LEGACY_OPERATOR_AUTH_ATTR and auth_backend == "feishu-authz")
+    ]
     # 信号型契约：缺了只是「中止后卡片不变色」，但那是**静默**失灵，所以要上报
     report["missing_signal"] = [n for n in SIGNAL_ADAPTER_ATTRS if not _has(cls, n)]
     # 处理生命周期：缺了也只是「reactions 开关静默失灵」，同样要上报（不能只靠名字不变）
@@ -734,4 +754,65 @@ def _has(cls: type, name: str) -> bool:
     try:
         return hasattr(cls, name)
     except Exception:  # pragma: no cover
+        return False
+
+
+def _operator_authz_module(target: Any) -> Any:
+    """找新版 Feishu 的 ``cards.authz`` 模块，不主动导入私有模块。
+
+    Hermes 1.0 的 Feishu 插件在加载 adapter 时已经导入了这个子模块，因此这里从
+    ``sys.modules`` 读现成对象。旧版/测试替身找不到它时返回 ``None``，由调用方回落
+    旧接口或 fail-closed，绝不在探测阶段制造 import 副作用。
+    """
+    cls = target if isinstance(target, type) else type(target)
+    seen: set = set()
+    for base in getattr(cls, "__mro__", (cls,)):
+        module_name = str(getattr(base, "__module__", "") or "")
+        if "." not in module_name or module_name in seen:
+            continue
+        seen.add(module_name)
+        package = module_name.rpartition(".")[0]
+        module = sys.modules.get(package + NEW_OPERATOR_AUTH_MODULE_SUFFIX)
+        if module is not None and callable(getattr(module, NEW_OPERATOR_AUTH_FUNC, None)):
+            return module
+    return None
+
+
+def operator_auth_backend(target: Any) -> Optional[str]:
+    """点击授权后端：``legacy`` / ``feishu-authz`` / ``None``。"""
+    try:
+        if callable(getattr(target, LEGACY_OPERATOR_AUTH_ATTR, None)):
+            return "legacy"
+    except Exception:  # pragma: no cover - 防御性
+        pass
+    return "feishu-authz" if _operator_authz_module(target) is not None else None
+
+
+def operator_authorized(adapter: Any, *, open_id: str, user_id: str = "",
+                        union_id: str = "", chat_id: str = "") -> bool:
+    """判断卡片点击人是否获授权，兼容旧方法与新 Feishu ``cards.authz``。
+
+    任何解析/调用异常都返回 ``False``。这个函数的返回值直接决定是否把 LarkDeck
+    点击交给 resolver；异常若穿透到 ``_on_card_action_trigger``，新版 Feishu 会把载荷
+    当合成文本事件送进会话，既可能误触发一轮回答，也可能回显按钮里的业务数据。
+    """
+    legacy = getattr(adapter, LEGACY_OPERATOR_AUTH_ATTR, None)
+    if callable(legacy):
+        try:
+            return bool(legacy(open_id))
+        except Exception:
+            logger.debug("[larkdeck] 旧版点击授权接口异常，按未授权处理", exc_info=True)
+            return False
+
+    module = _operator_authz_module(adapter)
+    checker = getattr(module, NEW_OPERATOR_AUTH_FUNC, None) if module is not None else None
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker(
+            adapter, str(open_id or ""), user_id=str(user_id or ""),
+            union_id=str(union_id or ""), chat_id=str(chat_id or ""),
+        ))
+    except Exception:
+        logger.debug("[larkdeck] 新版 Feishu 点击授权接口异常，按未授权处理", exc_info=True)
         return False

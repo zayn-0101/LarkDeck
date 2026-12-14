@@ -10,9 +10,11 @@
 ## 不变量（改动前必读）
 
 1. **绝不修改 Hermes 源码**，绝不 monkeypatch。所有能力通过公开契约拿：
-   `ctx.register_platform()` 覆盖内置 `feishu` 平台 + 子类化官方适配器
+   `plugin.yaml` 的 manifest v2 `requires_plugins: [feishu]` 先让官方 Feishu 插件加载，
+   再用 `ctx.register_platform()` 覆盖同名 `feishu` 平台 + 子类化官方适配器
    （`_discover_base_class()` 从注册表拿上一个工厂产出的官方类，再经 `merged_class()` 混入
-   `LarkDeckMixin`）。任何"顺手 patch 一下"都是设计错误，不是权宜之计。
+   `LarkDeckMixin`）。Hermes 0.21–0.23 的平台来自 bundled 层；Hermes 1.0+ 来自官方
+   `feishu` 插件。任何"顺手 patch 一下"都是设计错误，不是权宜之计。
 2. **卡片是增强，不是替代。** 任何卡片路径失败都必须回落到 `super()` 的官方实现。
    宁可退回纯文本，也不能因为卡片报错而丢消息。改 `adapter.py` 时逐条保住这个性质。
    native streaming（`SUPPORTS_NATIVE_STREAMING` + `send_stream_frame`）的帧失败由核心
@@ -21,7 +23,11 @@
    不把已有兼容债务当成允许继续裸访问的先例。适配器必需 / 可选、点击类属性 / 实例属性、
    显示 chrome、信号契约、reaction 与会话归属分别见该模块的契约清单。
    - 必需接口缺失时拒绝覆盖；可选能力缺失时保留消息回落，并如实报告缺失。
-   - `format_tool_event` 覆盖只是兼容保险，不能据此证明正文没有核心进度行；正文来源见下文。
+   - 官方 Feishu 2.x 把点击授权迁到 `cards.authz.is_operator_authorized()` 并移除
+     `_is_interactive_operator_authorized()`。只经 `compat.operator_authorized()` 调用；
+     旧方法 / 新模块都缺失或调用异常时必须 **fail-closed**，不能把按钮载荷交给会话。
+   - 官方 Feishu 2.x 不再提供 `format_tool_event` / `ToolCallChunk`。默认 own 正文不依赖该扩展点，
+     缺失不是“干净卡片失效”；legacy / `progress_lines_in_body: true` 必须另验。
    - `CALLBACK_INSTANCE_ATTRS` 只有登记，**没有类级探测键**；点击路径仍有裸 `self._loop`
      访问，不能宣称实例属性缺失已全面回落。
    - `interrupt_session_activity` 的核心查找名另有静态 best-effort 源码探测；它不能验证
@@ -33,7 +39,9 @@
    登记项不等于已实现，也不等于真机验收。
 4. **不假设版本。** 开发机与部署环境可能跑不同 Hermes 版本（容器 / NAS 常是镜像内固定版本），
    升级随时会发生，判据要按当前进程实际值来。
-   能力一律运行时探测，不写死版本号分支。
+   能力一律运行时探测，不写死版本号分支。版本展示优先读 `hermes_cli.__version__`，
+   再退 constants / `hermes_version` / dist metadata；Hermes 1.0.3 的旧 dist metadata
+   仍可能写 `0.21.4`，metadata-first 会误导自检。
 5. **卡片方言不可混用。** 要接服务端点击，必须使用所属方言的声明：
    - **1.0**：`{"tag":"action","actions":[...]}` 按钮行 + 按钮顶层 `value`。
    - **2.0**：组件级 `behaviors: [{"type":"callback","value":{...}}]`；回调值进入
@@ -50,7 +58,8 @@
 ## 目录
 
 ```
-plugin.yaml   插件清单（kind: platform，含 requires_env 与 config_schema 声明）
+plugin.yaml   插件清单（kind: platform，manifest_version: 2；requires_plugins 声明
+              feishu 2.0.1+ 的加载顺序，另有 requires_env 与 config_schema）
 __init__.py   插件入口：只从 core.adapter 转发 register
 core/         插件本体（Hermes 加载器以 hermes_plugins.larkdeck.core.* 命名空间加载）
   adapter.py    覆盖层：LarkDeckMixin（含 native streaming 契约）+ merged_class() + build_adapter() + register() + 启动自检

@@ -5,6 +5,9 @@
 
 ## 开发环境
 
+验证 Hermes 1.0+ 时，同机还必须有官方 `feishu` 插件；LarkDeck 的 manifest 负责加载顺序，
+不会替你启用它。0.21–0.23 的兼容路径使用 Hermes 内置 Feishu。
+
 ```bash
 git clone https://github.com/zayn-0101/LarkDeck.git larkdeck
 cd larkdeck

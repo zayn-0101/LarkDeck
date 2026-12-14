@@ -5,8 +5,8 @@
 > CardKit 2.0 的 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 插件，不修改
 > Hermes 源码。主回复在卡内流式更新；长回答会接续到后续卡片，澄清问题使用独立交互卡。
 
-[![version](https://img.shields.io/badge/version-0.7.24-blue.svg)](https://github.com/zayn-0101/LarkDeck/releases)
-[![AH (Hermes Agent) 0.21.x](https://img.shields.io/badge/AH-0.21.x-blueviolet.svg)](https://github.com/NousResearch/hermes-agent)
+[![version](https://img.shields.io/badge/version-0.7.25-blue.svg)](https://github.com/zayn-0101/LarkDeck/releases)
+[![AH (Hermes Agent) 1.0.x](https://img.shields.io/badge/AH-1.0.x-blueviolet.svg)](https://github.com/NousResearch/hermes-agent)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [中文](README.md) | [English](README.en.md)
@@ -25,7 +25,7 @@
 
 ## 快速开始
 
-前置：Hermes Agent 0.21.x 已安装并运行，飞书 / Lark 应用凭据已配置（应用创建见[安装指南](docs/guide/installation.md)）。
+前置：Hermes Agent 0.21.1+ 已安装并运行，飞书 / Lark 应用凭据已配置（应用创建见[安装指南](docs/guide/installation.md)）。Hermes 1.0+ 还需启用同机自带的官方 `feishu` 插件 2.0.1+；0.21.1–0.23.x 使用 Hermes 内置 Feishu，不需要另加 `feishu`。
 
 安装（默认软链到本仓库；NAS / 容器加 `--copy`）：
 
@@ -40,6 +40,7 @@ cd larkdeck
 ```yaml
 plugins:
   enabled:
+    - feishu       # Hermes 1.0+ 需要；0.21–0.23 只启用 larkdeck
     - larkdeck
 ```
 
@@ -100,7 +101,8 @@ plugins:
 
 ## 兼容与限制
 
-- **环境**：面向 Hermes Agent 0.21.x（已在 0.21.1 / 0.21.4 上验证），且官方 `feishu` 平台必须在同一进程可用；与同样接管 `feishu` 或改写 Hermes 源码的插件不能共存。
+- **环境**：支持 Hermes Agent 0.21.1+，已在 0.21.1、0.21.4 和 1.0.3 验证。Hermes 1.0+ 把 Feishu 拆成官方插件，LarkDeck 的 manifest 会先加载 `feishu` 2.0.1+ 再接管同名平台；0.21–0.23 继续使用 Hermes 内置 Feishu。与同样接管 `feishu` 或改写 Hermes 源码的插件不能共存。
+- **澄清点击（v0.7.25）**：Hermes 1.0 / Feishu 2.x 把点击授权迁到 `cards.authz.is_operator_authorized`。LarkDeck 会按运行时实际加载的接口选择旧方法或新入口；两者都缺失或授权调用异常时按“未授权”拒绝，避免把按钮载荷误送进会话。普通回复的卡片失败仍按 fail-open 交给官方适配器。
 - **失败时的行为**：无法继续卡片更新时，插件会把可回退的发送或编辑交给 Hermes
   官方实现；元素通道到期时先在同一张卡上续命，续命失败才降级为整卡替换。消息被撤回或删除时，是否补发
   由 Hermes 核心决定。

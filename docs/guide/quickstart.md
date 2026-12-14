@@ -4,7 +4,8 @@
 
 ## 前提
 
-- Hermes Agent 0.21.x 已安装并运行，官方飞书 / Lark 机器人已经能收发纯文本。
+- Hermes Agent 0.21.1+ 已安装并运行，官方飞书 / Lark 机器人已经能收发纯文本。
+- Hermes 1.0+ 还需要启用自带的官方 `feishu` 插件 2.0.1+；0.21–0.23 使用内置 Feishu。
 - 如果没有，先按 [安装指南](installation.md) 的环境要求与“准备机器人凭据”完成。
 
 ## 步骤
@@ -26,6 +27,7 @@ NAS / 容器用 `./install.sh --copy`。脚本不会删除已有目录；目标�
 ```yaml
 plugins:
   enabled:
+    - feishu       # Hermes 1.0+；0.21–0.23 删除这一行
     - larkdeck
   stream_reasoning_deltas: true   # 可选：想看到第 N 轮思考（round）时开启
   entries:
@@ -63,7 +65,7 @@ hermes gateway restart
 | 现象 | 先做什么 |
 |---|---|
 | 机器人毫无反应 | 确认网关在运行、机器人凭据正确；先看私聊里有没有纯文本回复 |
-| 收到纯文本而不是卡片 | 检查 `plugins.enabled` 是否含 `larkdeck`，重启网关；看启动日志的自检结果 |
+| 收到纯文本而不是卡片 | 检查 `plugins.enabled` 是否含 `larkdeck`；Hermes 1.0+ 还要含 `feishu`。重启网关后看启动日志的自检结果 |
 | 命令没反应 | 飞书网关里，生成回答期间发的命令会排队到回合结束；等空闲再发，或在 CLI / TUI 里执行 |
 | 卡片有但不更新 | 见 [故障排查](troubleshooting.md) 的“卡片不更新” |
 | 看不到思考 | 确认 `plugins.stream_reasoning_deltas: true`，并在空闲时发 `/reasoning on`；详见 [配置参考](configuration.md) 的 `show_reasoning` |

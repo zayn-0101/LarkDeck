@@ -24,9 +24,12 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_INSTALL = Path.home() / ".hermes" / "hermes-agent"
+_SOURCE_HERMES_HOME = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+DEFAULT_FEISHU_PLUGIN = (_SOURCE_HERMES_HOME / "plugins" / "feishu").resolve()
 
 _INNER = r'''
 import sys
+import types
 from pathlib import Path
 
 INSTALL = Path(sys.argv[1])
@@ -245,26 +248,46 @@ else:
 # （我们自己），会拿 larkdeck 的 register() 再跑一遍，配一个只认 register_platform 的
 # recording ctx，把启动自检/hook/command 全打乱（Hermes 0.21.4 实测）。旧版本靠
 # `hermes_plugins.feishu_platform.adapter` 这个不再存在的老模块名掩盖了这个坑。
-# 现在从 `compat.BUNDLED_FEISHU_PLATFORM_MODULES`（单一事实来源）里取真正加载过的内置模块。
-_builtin_modules = tuple(getattr(_compat_mod, "BUNDLED_FEISHU_PLATFORM_MODULES", ()) or ())
-_builtin_mod = next(
-    (sys.modules.get(_name) for _name in _builtin_modules if sys.modules.get(_name) is not None),
-    None,
-)
-if _builtin_mod is None or not callable(getattr(_builtin_mod, "register", None)):
-    problems.append("找不到内置 feishu 的 register()（entry 保真检查跑不起来）")
-else:
-    _captured: dict = {}
+# Hermes 1.0 把 Feishu 移成独立插件后，register.py 暴露了无副作用的
+# ``platform_kwargs()``；优先直接读取它。旧版仍从内置模块的 register() 捕获 kwargs。
+_captured: dict = {}
+_entry_source = None
+for _base in cls.__mro__:
+    _base_module = str(getattr(_base, "__module__", "") or "")
+    if "." not in _base_module or "larkdeck" in _base_module:
+        continue
+    _package = _base_module.rpartition(".")[0]
+    _register_mod = sys.modules.get(_package + ".register")
+    _builder = getattr(_register_mod, "platform_kwargs", None)
+    if callable(_builder):
+        try:
+            _captured.update(_builder())
+            _entry_source = _package + ".register.platform_kwargs"
+        except Exception as exc:
+            problems.append(f"独立 feishu 的 platform_kwargs() 调不通：{exc!r}")
+        break
+if not _captured:
+    _builtin_modules = tuple(getattr(_compat_mod, "BUNDLED_FEISHU_PLATFORM_MODULES", ()) or ())
+    _builtin_mod = next(
+        (sys.modules.get(_name) for _name in _builtin_modules if sys.modules.get(_name) is not None),
+        None,
+    )
+    if _builtin_mod is None or not callable(getattr(_builtin_mod, "register", None)):
+        problems.append("找不到 Feishu 的 register()/platform_kwargs()（entry 保真检查跑不起来）")
+    else:
+        _entry_source = _builtin_mod.__name__ + ".register"
 
-    class _RecordingCtx:                      # 只记录，不动真注册表
-        def register_platform(self, **kw):
-            _captured.update(kw)
-            return object()
+        class _RecordingCtx:                  # 只记录，不动真注册表
+            def register_platform(self, **kw):
+                _captured.update(kw)
+                return object()
 
-    try:
-        _builtin_mod.register(_RecordingCtx())
-    except Exception as exc:
-        problems.append(f"内置 register() 调不通，entry 保真检查失效：{exc!r}")
+        try:
+            _builtin_mod.register(_RecordingCtx())
+        except Exception as exc:
+            problems.append(f"内置 register() 调不通，entry 保真检查失效：{exc!r}")
+print(f"entry source   : {_entry_source}")
+if _captured:
     _IDENTITY = {"name", "label", "adapter_factory", "check_fn", "source", "plugin_name"}
     #: P3 的有意覆盖：内置 standalone sender 只能发纯文本；我们换成经合并适配器的卡片 sender。
     #: 这个字段的判据不是「同一个函数」，而是「可调用 + 不是内置那一枚」。
@@ -322,38 +345,65 @@ else:
 # 有真 Hermes 类型（`ToolCallChunk`）时才有意义，而单测是零 Hermes 依赖的。
 # 没有这条断言，把覆盖删掉 / 无视配置一律转发父类，四门禁全绿 —— 而用户看到的正是
 # 「正文区又滚起了 ⚙️ 工具行」（默认行为被静默改掉）。
+_tool_event_real = False
+_probe_event = types.SimpleNamespace(
+    tool_name="terminal", preview="date", args={"command": "date"})
 try:
     from gateway.stream_events import ToolCallChunk
     _probe_event = ToolCallChunk(tool_name="terminal", preview="date", args={"command": "date"})
+    _tool_event_real = True
+except Exception:
+    # Hermes 1.0 已移除这个模块，父类也不再提供 format_tool_event。默认 false
+    # 路径根本不读 event；仅当父类扩展点仍在时才要求真实类型。
+    pass
+# ⚠️ 要**实例**：`format_tool_event` 是普通方法（不是 classmethod），在类上调用会
+# 「missing 1 required positional argument: 'event'」（这一版就是这么红的）。
+try:
+    from gateway.config import PlatformConfig
+    _factory = getattr(platform_registry.get("feishu"), "adapter_factory", None)
+    _inst = _factory(PlatformConfig(enabled=True, extra={})) if _factory else None
 except Exception as _exc:      # noqa: BLE001
-    problems.append(f"拿不到 ToolCallChunk，工具行开关这条断言失效：{_exc!r}")
-else:
-    # ⚠️ 要**实例**：`format_tool_event` 是普通方法（不是 classmethod），在类上调用会
-    # 「missing 1 required positional argument: 'event'」（这一版就是这么红的）。
-    try:
-        from gateway.config import PlatformConfig
-        _factory = getattr(platform_registry.get("feishu"), "adapter_factory", None)
-        _inst = _factory(PlatformConfig(enabled=True, extra={})) if _factory else None
-    except Exception as _exc:      # noqa: BLE001
-        _inst = None
-        problems.append(f"造不出适配器实例，工具行开关这条断言失效：{_exc!r}")
+    _inst = None
+    problems.append(f"造不出适配器实例，工具行开关这条断言失效：{_exc!r}")
+_saved_cfg = dict(getattr(_admin_mod, "_CONFIG", {}) or {})
+try:
+    if _inst is None:
+        raise SystemExit(5)
     _mix = _inst
-    _saved_cfg = dict(getattr(_admin_mod, "_CONFIG", {}) or {})
-    try:
-        if _mix is None:
-            raise SystemExit(5)
-        _admin_mod.configure(progress_lines_in_body=False)
-        _eaten = _mix.format_tool_event(_probe_event, mode="all", preview_max_len=40)
-        if _eaten is not None:
-            problems.append(f"默认必须**吃掉**核心的工具行（正文才干净），实得 {_eaten!r}")
-        _admin_mod.configure(progress_lines_in_body=True)
-        _shown = _mix.format_tool_event(_probe_event, mode="all", preview_max_len=40)
-        if not _shown:
-            problems.append("`progress_lines_in_body: true` 时必须原样转发父类（能看到工具行），"
-                            f"实得 {_shown!r}")
-    finally:
-        _admin_mod._CONFIG.clear()
-        _admin_mod._CONFIG.update(_saved_cfg)
+    _actual_parent_chrome = getattr(
+        super(_admin_mod.LarkDeckMixin, _mix), "format_tool_event", None)
+    if callable(_actual_parent_chrome) and not _tool_event_real:
+        problems.append("父类仍提供 format_tool_event，但拿不到真实 ToolCallChunk；"
+                        "这条转发断言失效")
+    if callable(_actual_parent_chrome):
+        _chrome_probe = "live"
+    else:
+        # Hermes 1.0 移除了这个扩展点，当前生产路径本来就不会调用它。插件仍保留
+        # 覆盖作为向前兼容保险 ⇒ 用最小合成父类验证同一配置语义。不能因此把
+        # 「无视配置一律转发」这类退化漏成绿灯。
+        class _SyntheticChromeParent:
+            def format_tool_event(self, event, *, mode="all", preview_max_len=40):
+                return f"{event.tool_name}:{mode}:{preview_max_len}"
+
+        class _SyntheticChromeProbe(_admin_mod.LarkDeckMixin, _SyntheticChromeParent):
+            pass
+
+        _mix = object.__new__(_SyntheticChromeProbe)
+        _chrome_probe = "synthetic"
+    _admin_mod.configure(progress_lines_in_body=False)
+    _eaten = _mix.format_tool_event(_probe_event, mode="all", preview_max_len=40)
+    if _eaten is not None:
+        problems.append(f"默认必须**吃掉**核心的工具行（正文才干净），实得 {_eaten!r}")
+    _admin_mod.configure(progress_lines_in_body=True)
+    _shown = _mix.format_tool_event(_probe_event, mode="all", preview_max_len=40)
+    if not _shown:
+        problems.append("`progress_lines_in_body: true` 时必须原样转发父类（能看到工具行），"
+                        f"实得 {_shown!r}")
+    print(f"display chrome parent: {'present' if callable(_actual_parent_chrome) else 'absent'}"
+          f" · probe={_chrome_probe}")
+finally:
+    _admin_mod._CONFIG.clear()
+    _admin_mod._CONFIG.update(_saved_cfg)
 # CardKit 的**请求构造器必须齐**（R7 审计的「仍未收口」第 3 条的另一面）：会话预览那两个模型
 # 曾经与其它 CardKit 模型在**同一个 import 块**里 —— 老 SDK 缺它们会让**整条 CardKit 传输**
 # 一起关掉（fail-open 回 patch，用户失去打字机），而他根本没开过预览。现在拆开单独 import，
@@ -546,17 +596,23 @@ def main() -> int:
         (home / "plugins").mkdir(parents=True)
         # 软链仓库本身 —— 改代码立即生效，不需要重装。
         (home / "plugins" / "larkdeck").symlink_to(REPO, target_is_directory=True)
-        (home / "config.yaml").write_text(
-            "plugins:\n"
-            "  enabled:\n"
-            "    - larkdeck\n"
+        enabled = ["larkdeck"]
+        if (DEFAULT_FEISHU_PLUGIN / "plugin.yaml").is_file():
+            (home / "plugins" / "feishu").symlink_to(
+                DEFAULT_FEISHU_PLUGIN, target_is_directory=True)
+            enabled.insert(0, "feishu")
+        config_text = (
+            "plugins:\n  enabled:\n"
+            + "".join(f"    - {name}\n" for name in enabled)
+            + (
             "  entries:\n"
             "    larkdeck:\n"
             "      settings:\n"
             "        clarify_cards: false\n"
-            "        context_style: bar\n",
-            encoding="utf-8",
+            "        context_style: bar\n"
+            )
         )
+        (home / "config.yaml").write_text(config_text, encoding="utf-8")
         # 让软链里的包能被 import（父目录上 sys.path）。
         env = dict(os.environ)
         env["HERMES_HOME"] = str(home)

@@ -69,6 +69,25 @@ if _problems:
 
 
 # --------------------------------------------------------------------------- #
+# 类级替身属性
+# --------------------------------------------------------------------------- #
+_CLASS_ATTR_MISSING = object()
+
+
+def _saved_class_attr(cls: type, name: str) -> Any:
+    """保存 ``cls.__dict__`` 里的原描述符，不能经 ``getattr`` 解包 staticmethod。"""
+    return cls.__dict__.get(name, _CLASS_ATTR_MISSING)
+
+
+def _restore_class_attr(cls: type, name: str, saved: Any) -> None:
+    if saved is _CLASS_ATTR_MISSING:
+        if name in cls.__dict__:
+            delattr(cls, name)
+        return
+    setattr(cls, name, saved)
+
+
+# --------------------------------------------------------------------------- #
 # 测试替身
 # --------------------------------------------------------------------------- #
 class _StubResult:
@@ -326,6 +345,89 @@ def test_probe_adapter_class_reports_missing():
         assert list(bare["missing_callback"]) == list(compat.CALLBACK_ADAPTER_ATTRS), bare
     except KeyError as exc:  # P5a2 变异：删掉报告键会让探测结果无法上卡
         raise AssertionError(f"探测报告必须包含完整契约键：{exc!r}; bare={bare!r}") from exc
+
+
+def test_operator_auth_supports_new_feishu_authz_module():
+    """Hermes 1.0 的 Feishu 点击授权走 ``cards.authz``，旧方法不能继续写死。"""
+    class Legacy:
+        def _is_interactive_operator_authorized(self, open_id):
+            return open_id == "ou_legacy"
+
+    assert compat.operator_auth_backend(Legacy) == "legacy"
+    assert compat.operator_authorized(Legacy(), open_id="ou_legacy") is True
+    assert compat.operator_authorized(Legacy(), open_id="ou_bad") is False
+
+    class NewAdapter:
+        pass
+
+    NewAdapter.__module__ = "hermes_plugins.audit_feishu.adapter"
+    module_name = "hermes_plugins.audit_feishu.cards.authz"
+    module = types.ModuleType(module_name)
+    calls: list = []
+
+    def _authorize(adapter, open_id, *, user_id="", union_id="", chat_id=""):
+        calls.append((adapter, open_id, user_id, union_id, chat_id))
+        return open_id == "ou_new" and user_id == "on_new" and chat_id == "oc_new"
+
+    module.is_operator_authorized = _authorize
+    sys.modules[module_name] = module
+    try:
+        adapter_obj = NewAdapter()
+        assert compat.operator_auth_backend(NewAdapter) == "feishu-authz"
+        report = compat.probe_report(NewAdapter)
+        assert compat.LEGACY_OPERATOR_AUTH_ATTR not in report["missing_callback"], report
+        assert compat.operator_authorized(
+            adapter_obj, open_id="ou_new", user_id="on_new",
+            union_id="un_new", chat_id="oc_new") is True
+        assert calls and calls[0] == (
+            adapter_obj, "ou_new", "on_new", "un_new", "oc_new"), calls
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("auth backend failed")
+
+        module.is_operator_authorized = _boom
+        assert compat.operator_authorized(adapter_obj, open_id="ou_new") is False
+    finally:
+        sys.modules.pop(module_name, None)
+
+    class Unsupported:
+        pass
+
+    assert compat.operator_auth_backend(Unsupported) is None
+    assert compat.operator_authorized(Unsupported(), open_id="ou_any") is False
+
+
+def test_manifest_declares_official_feishu_plugin_dependency():
+    """Hermes 1.0 loads Feishu as a plugin; manifest v2 must order it before LarkDeck."""
+    manifest = (_REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8")
+    assert re.search(r"^manifest_version:\s*2\s*$", manifest, re.MULTILINE), manifest[:500]
+    block = re.search(
+        r"^requires_plugins:\s*\n((?:[ \t]+.*\n)+?)(?=^[^\s#])",
+        manifest,
+        re.MULTILINE,
+    )
+    assert block, manifest[:800]
+    assert re.search(r"^\s+-\s+id:\s*feishu\s*$", block.group(1), re.MULTILINE), block.group(1)
+    assert re.search(r'^\s+version_range:\s*">=2\.0\.1"\s*$',
+                     block.group(1), re.MULTILINE), block.group(1)
+
+
+def test_hermes_version_prefers_live_cli_version_over_stale_metadata():
+    """Hermes 1.0.3 的 dist metadata 仍可能写 0.21.4；自检必须读运行中的 CLI。"""
+    names = ("_version_cli", "_version_constants", "_version_module", "_version_metadata")
+    saved = {name: getattr(compat, name) for name in names}
+    try:
+        compat._version_cli = lambda: "1.0.3"
+        compat._version_constants = lambda: "0.23.0"
+        compat._version_module = lambda: "0.22.0"
+        compat._version_metadata = lambda: "0.21.4"
+        assert compat.hermes_version() == "1.0.3"
+
+        compat._version_cli = lambda: None
+        assert compat.hermes_version() == "0.23.0"
+    finally:
+        for name, value in saved.items():
+            setattr(compat, name, value)
 
 
 def test_probe_report_warnings_name_the_right_contract():
@@ -1060,7 +1162,7 @@ def _golden_trace() -> dict:
 
     raw = _make()
     raw._client = client
-    old_reqs = adapter.LarkDeckMixin._ld_ck_requests
+    old_reqs = _saved_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests")
     old_interval = adapter._STREAM_MIN_INTERVAL
     # ⚠️ 必须**保存并恢复整份 `_CONFIG`**：夹具对环境极其敏感（`footer` / `panel_expanded` /
     # `show_model` 都会进收尾那张卡的 JSON），而全套件跑起来时前面的用例会改配置 ——
@@ -1135,7 +1237,7 @@ def _golden_trace() -> dict:
     finally:
         time.monotonic, time.time = saved_monotonic, saved_time
         context.reset()
-        adapter.LarkDeckMixin._ld_ck_requests = old_reqs
+        _restore_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests", old_reqs)
         adapter._STREAM_MIN_INTERVAL = old_interval
         adapter._CONFIG.clear()
         adapter._CONFIG.update(saved_config)
@@ -1532,7 +1634,7 @@ def test_cardkit_transport_writes_elements_and_falls_open():
             AssertionError("cardkit 模式不该走 _ld_send_card"))
         adapter.configure(native_transport="cardkit", theme="neutral",
                           show_reasoning=True)   # 题目是写入次序，需要推理块真的在长
-        old_reqs = adapter.LarkDeckMixin._ld_ck_requests
+        old_reqs = _saved_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests")
         old_interval = adapter._STREAM_MIN_INTERVAL
         adapter._STREAM_MIN_INTERVAL = 0.0        # 帧节流窗口：测试里连发两帧要都能过
         adapter.LarkDeckMixin._ld_ck_requests = staticmethod(_fake_requests)
@@ -3021,7 +3123,7 @@ def test_cardkit_transport_writes_elements_and_falls_open():
                 f"{_once.__name__} 应当 60 秒只打一条，实际打了 {len(hits)} 条"
     finally:
         try:
-            adapter.LarkDeckMixin._ld_ck_requests = old_reqs
+            _restore_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests", old_reqs)
             adapter._STREAM_MIN_INTERVAL = old_interval
         except NameError:
             pass
@@ -7011,7 +7113,7 @@ def test_entity_card_always_gets_a_footer_element_when_the_footer_is_enabled():
     并断言**建出来的那张卡**里有没有 `CARDKIT_FOOTER_ID`（元素表的来源就是这张卡）。
     """
     defaults = dict(adapter._DEFAULTS)
-    old_reqs = adapter.LarkDeckMixin._ld_ck_requests
+    old_reqs = _saved_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests")
     try:
         # 真环境里 `_ld_ck_requests()` 会 import 真的 `lark_oapi` 来造请求对象（本仓库的
         # venv 里**装得有**）⇒ 换成哑对象，这样 `calls["entity"]` 收到的才是能解析的卡 JSON
@@ -7032,7 +7134,7 @@ def test_entity_card_always_gets_a_footer_element_when_the_footer_is_enabled():
                 "（判据是**配置**，不是这一刻有没有数据 —— 元素表在建实体时定死，"
                 "漏了它这一回合就永远写不上页脚与短码）")
     finally:
-        adapter.LarkDeckMixin._ld_ck_requests = old_reqs
+        _restore_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests", old_reqs)
         adapter.configure(**defaults)
 
 
@@ -9590,7 +9692,7 @@ def test_cardkit_answer_write_failure_keeps_specific_reason_and_code():
     什么码全丢。判据必须两边都钉：① reason 点名 `answer`；② 230099 进错误码账本。
     """
     defaults = dict(adapter._DEFAULTS)
-    old_reqs = adapter.LarkDeckMixin._ld_ck_requests
+    old_reqs = _saved_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests")
     old_interval = adapter._STREAM_MIN_INTERVAL
     context.reset()
     panel.reset()
@@ -9611,7 +9713,7 @@ def test_cardkit_answer_write_failure_keeps_specific_reason_and_code():
         assert "帧处理异常" not in reason, reason
         assert int((snap.get("codes") or {}).get("230099", 0)) >= 1, snap
     finally:
-        adapter.LarkDeckMixin._ld_ck_requests = old_reqs
+        _restore_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests", old_reqs)
         adapter._STREAM_MIN_INTERVAL = old_interval
         context.reset()
         panel.reset()
@@ -10191,7 +10293,7 @@ def test_text_profile_applies_device_tokens_to_entity_card():
 def test_card_builders_apply_text_profile_not_just_the_helper():
     """P1b：字号档位必须真的接到两条建卡路径（普通卡 + CardKit 实体卡），不能只有 helper 自证。"""
     defaults = dict(adapter._DEFAULTS)
-    saved_reqs = adapter.LarkDeckMixin._ld_ck_requests
+    saved_reqs = _saved_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests")
     try:
         adapter.configure(text_profile="mobile_friendly")
         card = adapter.LarkDeckMixin._ld_build_card(
@@ -10217,7 +10319,7 @@ def test_card_builders_apply_text_profile_not_just_the_helper():
         except (KeyError, TypeError, IndexError) as exc:  # P1b-9 变异：实体卡不接字号档位
             raise AssertionError(f"CardKit 实体卡没有应用字号档位：{exc!r}; entity={entity!r}") from exc
     finally:
-        adapter.LarkDeckMixin._ld_ck_requests = saved_reqs
+        _restore_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests", saved_reqs)
         adapter._CONFIG.clear()
         adapter._CONFIG.update(defaults)
         adapter._apply_metrics_config()
@@ -11159,7 +11261,7 @@ def test_ck_capacity_on_a_body_write_is_fatal_not_degrade():
     raw = _make()
     raw._client = client
     adapter.configure(native_transport="cardkit", unified_panel=True)
-    old_reqs = adapter.LarkDeckMixin._ld_ck_requests
+    old_reqs = _saved_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests")
     old_interval = adapter._STREAM_MIN_INTERVAL
     adapter._STREAM_MIN_INTERVAL = 0.0
     adapter.LarkDeckMixin._ld_ck_requests = staticmethod(_fake_ck_requests)
@@ -11171,7 +11273,7 @@ def test_ck_capacity_on_a_body_write_is_fatal_not_degrade():
         state = raw._ld_stream_get("oc_ck_cap:t-cap") or {}
         assert not state.get("ck_degrade"), f"不许把容量满记成降级：{state.get('ck_degrade')}"
     finally:
-        adapter.LarkDeckMixin._ld_ck_requests = old_reqs
+        _restore_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests", old_reqs)
         adapter._STREAM_MIN_INTERVAL = old_interval
 
 
@@ -11196,7 +11298,7 @@ def test_ck_create_rejection_is_traced_with_the_inner_reason():
     raw = _make()
     raw._client = client
     adapter.configure(native_transport="cardkit", unified_panel=True)
-    old_reqs = adapter.LarkDeckMixin._ld_ck_requests
+    old_reqs = _saved_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests")
     adapter.LarkDeckMixin._ld_ck_requests = staticmethod(_fake_ck_requests)
     adapter._log_ck_reject_once._at = 0.0
     try:
@@ -11204,7 +11306,7 @@ def test_ck_create_rejection_is_traced_with_the_inner_reason():
             assert not _run(raw.send_stream_frame("正文", chat_id="oc_ck_cap2", turn_id="t-cap2")), \
                 "建实体被拒 ⇒ 本帧 fail-open"
     finally:
-        adapter.LarkDeckMixin._ld_ck_requests = old_reqs
+        _restore_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests", old_reqs)
     text = "\n".join(r.getMessage() for r in records)
     assert "元素数到顶" in text and "不重试" in text, f"必须留痕并说清处置：{text!r}"
     assert calls["create"] == 1, f"建实体只该试一次（确定性失败，永不重试）：{calls['create']}"
@@ -11232,7 +11334,7 @@ def test_empty_panel_diagnostic_reports_only_on_terminal_frames():
     raw = _make()
     raw._client = client
     adapter.configure(native_transport="cardkit", unified_panel=True)
-    old_reqs = adapter.LarkDeckMixin._ld_ck_requests
+    old_reqs = _saved_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests")
     old_interval = adapter._STREAM_MIN_INTERVAL
     adapter.LarkDeckMixin._ld_ck_requests = staticmethod(_fake_ck_requests)
     adapter._STREAM_MIN_INTERVAL = 0.0
@@ -11254,7 +11356,7 @@ def test_empty_panel_diagnostic_reports_only_on_terminal_frames():
                      f"（不报就等于把这条诊断废掉）：{[r.getMessage() for r in records]}")
         assert "诊断" in hit[0], f"报出来的必须带只读诊断（否则猜不出是哪种成因）：{hit[0]}"
     finally:
-        adapter.LarkDeckMixin._ld_ck_requests = old_reqs
+        _restore_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests", old_reqs)
         adapter._STREAM_MIN_INTERVAL = old_interval
         adapter._log_empty_panel_once._at = 0.0
         panel.reset()
@@ -11312,7 +11414,7 @@ def test_ck_write_window_guard_skips_the_decor_batch_without_freezing_it():
     raw = _make()
     raw._client = client
     adapter.configure(native_transport="cardkit", unified_panel=True)
-    old_reqs = adapter.LarkDeckMixin._ld_ck_requests
+    old_reqs = _saved_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests")
     old_interval = adapter._STREAM_MIN_INTERVAL
     adapter.LarkDeckMixin._ld_ck_requests = staticmethod(_fake_ck_requests)
     adapter._STREAM_MIN_INTERVAL = 0.0
@@ -11374,7 +11476,7 @@ def test_ck_write_window_guard_skips_the_decor_batch_without_freezing_it():
         assert wrote == skipped_ids, \
             f"补写的必须**正好**是刚才让出的那些元素（让出 {skipped_ids} / 补写 {wrote}）"
     finally:
-        adapter.LarkDeckMixin._ld_ck_requests = old_reqs
+        _restore_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests", old_reqs)
         adapter._STREAM_MIN_INTERVAL = old_interval
         # ⚠️ `context.set_context_override` 钉的是**配置类**状态，`context.reset()` **故意不清**它
         # （见它的 docstring）—— 不复位就会泄漏给后面的用例（实测：把「未命中返回 None」那条
@@ -11405,7 +11507,7 @@ def test_ck_write_window_guard_never_trips_at_production_cadence():
     raw = _make()
     raw._client = client
     adapter.configure(native_transport="cardkit", unified_panel=True)
-    old_reqs = adapter.LarkDeckMixin._ld_ck_requests
+    old_reqs = _saved_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests")
     real_monotonic = time.monotonic
     clock = {"t": 1_700_000_000.0}
     adapter.LarkDeckMixin._ld_ck_requests = staticmethod(_fake_ck_requests)
@@ -11435,7 +11537,7 @@ def test_ck_write_window_guard_never_trips_at_production_cadence():
         assert len(calls["content"]) == 24, f"每一帧的正文都该照常写：{len(calls['content'])}"
     finally:
         time.monotonic = real_monotonic           # type: ignore[assignment]
-        adapter.LarkDeckMixin._ld_ck_requests = old_reqs
+        _restore_class_attr(adapter.LarkDeckMixin, "_ld_ck_requests", old_reqs)
         context.reset()
         panel.reset()
 
@@ -12184,6 +12286,35 @@ def test_v1_structured_degrade_patches_same_card():
         assert state.get("card_id") == "ck_1", f"续命要留着元素通道（card_id 不动）：{state}"
         assert calls["create"] == 1, calls["create"]
         assert calls["patch"] >= 1, calls["patch"]
+
+        # 续命失败时还必须真的走同卡 legacy patch；只把状态标成 degraded 不算完成降级。
+        # 这一格直接钉住 `_ld_structured_degrade` 的提交动作，避免「续命成功」路径把
+        # 回落 patch 的退化遮住。
+        fallback_state = {
+            "message_id": "om_v1d_fallback",
+            "chat_id": "oc_v1d_fallback",
+            "status": "processing",
+        }
+        fallback_live = {"card_id": "ck_1", "ck_seq": 7}
+        fallback_updates: list = []
+
+        async def _revive_failed(*args, **kwargs):
+            return False
+
+        async def _record_fallback_update(chat_id, message_id, card):
+            fallback_updates.append((chat_id, message_id, card))
+            return types.SimpleNamespace(success=True)
+
+        raw._ld_revive_card = _revive_failed
+        raw._ld_update_card = _record_fallback_update
+        assert _run(raw._ld_structured_degrade(
+            "oc_v1d_fallback", fallback_state, fallback_live, "hello world", 300309,
+            status="completed")) is True
+        assert len(fallback_updates) == 1, fallback_updates
+        assert fallback_updates[0][:2] == ("oc_v1d_fallback", "om_v1d_fallback"), \
+            f"续命失败必须在原卡回落，不能只标记后冻结：{fallback_updates!r}"
+        assert fallback_live.get("engine_stamp") == "degraded", fallback_live
+        assert fallback_live.get("card_id") == "", fallback_live
     finally:
         raw._ld_heartbeat_cancel_chat("oc_v1d")
         if old_reqs is None:
@@ -14666,9 +14797,11 @@ def test_v073_footer_turn_scope_and_status_is_explicit() -> None:
         assert real.startswith("✅ 已完成 · "), real
         # B2 收尾竞态：panel 快照还没写上结局（processing/缺失）时，收尾帧的
         # `default_status="completed"` 必须兜住 ✅（否则 on_session_end 排队就会丢）。
-        assert adapter.LarkDeckMixin._ld_frame_footer(
+        race_footer = adapter.LarkDeckMixin._ld_frame_footer(
             {"chat_id": "oc_v073_race", "t0": time.monotonic() - 1.0},
-            default_status="completed").startswith("✅ 已完成 · ")
+            default_status="completed")
+        assert race_footer is not None, "真回合收尾不能把页脚整段丢掉"
+        assert race_footer.startswith("✅ 已完成 · "), race_footer
     finally:
         panel.reset()
         context.set_context_override(None)
@@ -18015,6 +18148,12 @@ def test_v0720_revive_failure_falls_back_to_degrade():
         raw._ld_heartbeat_cancel_chat("oc_rev_f")
         if old_reqs is None:
             delattr(target_cls, "_ld_ck_requests")
+        elif isinstance(old_reqs, (classmethod, staticmethod)):
+            target_cls._ld_ck_requests = old_reqs
+        else:
+            # `_ld_ck_requests` 的公开形态是 staticmethod；若前一条用例留下了已解绑的
+            # 普通函数，直接赋回类会让实例调用多传一个 self。恢复时按原契约重新包装。
+            target_cls._ld_ck_requests = staticmethod(old_reqs)
         adapter._CONFIG.clear()
         adapter._CONFIG.update(saved_config)
         adapter._STREAM_MIN_INTERVAL = old_interval
@@ -18602,6 +18741,8 @@ def main() -> int:    # `--only <子串>`：只跑名字里含该子串的用例
         if not tests:
             return 2
     failed = 0
+    original_ck_requests = _saved_class_attr(
+        adapter.LarkDeckMixin, "_ld_ck_requests")
     for name, fn in tests:
         try:
             # v0.7.0 P1.5：生产默认已切 own；旧用例的断言语义是 legacy 路径，
@@ -18621,6 +18762,12 @@ def main() -> int:    # `--only <子串>`：只跑名字里含该子串的用例
             print(f"ERROR {name}: {type(exc).__name__}: {exc}")
         else:
             print(f"ok    {name}")
+        finally:
+            # 用例里的替身可能因中途断言失败没走自己的 finally。类描述符一旦被
+            # `getattr` 解包后写回普通函数，后续用例会级联 TypeError，把真正的
+            # red-assert 误判成 red-crash。这里给全套用例兜底恢复原始描述符。
+            _restore_class_attr(
+                adapter.LarkDeckMixin, "_ld_ck_requests", original_ck_requests)
     print(f"\n{len(tests) - failed}/{len(tests)} passed")
     return 1 if failed else 0
 

@@ -8,6 +8,14 @@
 > 若启动日志自检行**行末**没有 `插件 v… @ …` 这一段，说明你跑的仍是 0.7.16 或更早。
 > 原因与修法见[故障排查](docs/guide/troubleshooting.md)（“升级没生效”）。
 
+## [0.7.25] - 2026-12-14
+
+- 修复：**Hermes 1.0.3 / 官方 Feishu 2.0.1 的澄清卡点击授权不再断链**。Feishu 2.x 删除了适配器上的 `_is_interactive_operator_authorized()`，点击授权改由 `cards.authz.is_operator_authorized()` 提供；LarkDeck 现在按运行时实际加载的接口选择旧方法或新入口，并在两者缺失或授权异常时按未授权拒绝。
+- 变更：`plugin.yaml` 升为 manifest v2，并声明 `requires_plugins: feishu (>=2.0.1)`。Hermes 1.0+ 会把官方 Feishu 插件排在 LarkDeck 前面；依赖负责顺序，不会自动替用户启用 Feishu。0.21–0.23 仍使用 Hermes 内置 Feishu。
+- 修复：Hermes 1.0.3 的 dist metadata 仍可能写 `0.21.4`，插件自检现在优先读运行中的 `hermes_cli.__version__`，再退其它版本来源。
+- 修复：官方 Feishu 2.x 不再提供 `format_tool_event` / `ToolCallChunk` 时，默认 own 正文路径不再误报“干净工具卡片静默失效”。legacy 正文与 `progress_lines_in_body: true` 仍按兼容路径单独探测。
+- 说明：没有新增或删除卡片元素、配置键或数据；澄清点击授权失败只拒绝该次点击，普通回复的卡片失败仍回落官方发送。
+
 ## [0.7.24] - 2026-12-03
 
 - 修复：**ACP 压缩回执不再单独成卡**。billion-context 一类代理会把压缩回执（`📦 [ACP] Compressed …` 等 9 种图标）作为非回合中间消息发进来，过去会被 `send()` 的非回合分支渲染成一张独立卡，还常带一条引用回复。现在只在这类中间消息里按行剥离已知 marker：只有回执时整条丢弃（返回成功、空 `message_id`）；回执后还有模型旁白时逐行删掉回执、保留旁白。`📊 [ACP] acp_status` 多行报告块与未识别的回执形状保持原样（fail-open），后者最多留一条 60 秒限流日志。关掉卡片（`cards=false`）时同样过滤，回执不再变成纯文本消息。

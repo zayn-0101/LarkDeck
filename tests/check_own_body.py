@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import os
 import pathlib
 import sys
@@ -43,7 +44,12 @@ def _compose(accumulated: str, progress: str) -> str:
     from gateway.stream_consumer import GatewayStreamConsumer
     node = types.SimpleNamespace(_accumulated=accumulated,
                                  _tool_progress_lines=list(progress.splitlines()))
-    return GatewayStreamConsumer._compose_frame_content(node)
+    method = GatewayStreamConsumer._compose_frame_content
+    # Hermes 1.0 把方法从“读节点状态”改成显式收 ``text``；支持两边，
+    # 避免门禁把上游签名变化误报成插件正文逻辑回归。
+    if len(inspect.signature(method).parameters) == 1:
+        return method(node)
+    return method(node, accumulated)
 
 
 def main() -> int:

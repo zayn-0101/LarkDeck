@@ -4,8 +4,10 @@
 
 ## 环境要求
 
-- **Hermes Agent 0.21.x**，`hermes --version` 能正常输出；已在 0.21.1 和 0.21.4 验证。
-- 官方 `feishu` 平台在同一进程启用。LarkDeck 是叠加层，官方平台不可用时不会生效。
+- **Hermes Agent 0.21.1+**，`hermes --version` 能正常输出；已在 0.21.1、0.21.4 和 1.0.3 验证。
+- **Hermes 1.0+**：启用同机自带的官方 `feishu` 插件 `2.0.1+`。LarkDeck 的 manifest v2 会声明依赖，让 Feishu 先注册；两个插件都要在 `plugins.enabled` 里。
+- **Hermes 0.21.1–0.23.x**：官方 Feishu 仍在 Hermes 内，只需启用 `larkdeck`。
+- 官方 `feishu` 平台必须在网关同一进程可用。LarkDeck 是叠加层，官方平台缺失时会打印自检失败并保持纯文本，不会伪装成已接管。
 - 一个飞书 / Lark 机器人应用（App ID + App Secret），已开启机器人能力。
 - macOS / Linux，或 NAS / 容器；安装需要 `bash` 和 `git`。不需要额外 Python 包，LarkDeck 复用 Hermes 的 Python 环境。
 
@@ -49,10 +51,10 @@ cd larkdeck
 
 ```text
 请安装 LarkDeck（Hermes 的飞书卡片插件），遵守以下步骤：
-1. 先确认 `hermes --version` 输出 0.21.x；不满足就停下来告诉我。
+1. 先运行 `hermes --version`，要求版本不低于 0.21.1；再运行 `hermes plugins list` 确认 Hermes 1.0+ 是否已安装并启用官方 `feishu` 插件 2.0.1+。缺少时先停下来告诉我，不要禁用 Feishu。
 2. 把仓库克隆到持续保留的目录：`git clone https://github.com/zayn-0101/LarkDeck.git ~/larkdeck`。目录已存在就换一个，不要删除已有目录；软链安装不要放在会被清理的临时目录。
 3. `cd ~/larkdeck && ./install.sh`（若上一步换了目录，这里保持一致）。NAS / 容器改用 `./install.sh --copy`；不要加其他参数。
-4. 编辑 `~/.hermes/config.yaml`：把 `larkdeck` 加进 `plugins.enabled` 列表，保留原有内容；改前备份文件。
+4. 编辑 `~/.hermes/config.yaml`：保留原有内容；Hermes 1.0+ 同时启用 `feishu` 与 `larkdeck`，0.21–0.23 只加 `larkdeck`。改前备份文件。
 5. 运行 `hermes gateway restart`。
 6. 查看网关日志（通常是 `~/.hermes/logs/agent.log`）里最后一行以 `[larkdeck] 启动自检` 开头的记录；失败就把原文发给我，不要删除 `~/.hermes/plugins/larkdeck`。
 7. 汇报：安装模式、插件目录、自检结果；如果开启了 `plugins.stream_reasoning_deltas: true`，也说明。
@@ -65,9 +67,12 @@ cd larkdeck
 ```yaml
 plugins:
   enabled:
+    - feishu
     - larkdeck
   stream_reasoning_deltas: true   # 可选：想看到第 N 轮思考（round）时开启
 ```
+
+上面的 `feishu` 行只属于 Hermes 1.0+；0.21–0.23 的 Feishu 由 Hermes 内置，删除该行即可。列表里两行都写也不会改变卡片配置路径，LarkDeck 仍读 `plugins.entries.larkdeck.settings.*`。
 
 保存后重启网关：
 
@@ -96,7 +101,7 @@ hermes gateway restart
    预期（版本、Hermes 版本与钩子列表随环境变化）：
 
    ```text
-   [larkdeck] 启动自检通过：Hermes 0.21.x · feishu 平台已由 larkdeck 接管 · native 传输 cardkit · 钩子 post_api_request/on_stream_start/on_stream_delta/on_stream_end/pre_tool_call/post_tool_call/pre_gateway_dispatch/on_session_end · /larkdeck 命令已注册 · 插件 v0.7.x @ /path/to/plugins/larkdeck
+   [larkdeck] 启动自检通过：Hermes 1.0.x · feishu 平台已由 larkdeck 接管 · native 传输 cardkit · 钩子 post_api_request/on_stream_start/on_stream_delta/on_stream_end/pre_tool_call/post_tool_call/pre_gateway_dispatch/on_session_end · /larkdeck 命令已注册 · 插件 v0.7.x @ /path/to/plugins/larkdeck
    ```
 
    行末的 `插件 v<版本> @ <目录>` 回答「**现在跑的到底是哪一份代码**」—— 排障时先看这一段。
@@ -188,7 +193,7 @@ hermes gateway restart
 | `目标已是软链，指向 ...` | 软链指向另一个仓库副本 | 确认要保留哪一份，自行移除旧软链后重跑 | 一台机器只保留一份安装 |
 | `Permission denied` / 无法创建目录 | `$HERMES_HOME` 不属于当前用户，常见于曾用 sudo 安装 | 修正目录属主，或用 `HERMES_HOME` 指向可写目录；不要用 sudo 跑 `install.sh` | 用运行网关的同一个用户安装 |
 | `install.sh 的 FILES 清单与仓库实际运行文件不一致` | 仓库多了 / 少了运行模块，或改过 `install.sh` | 用干净 clone 安装；开发者在同步文件清单后重试 | 不要从正在手工改运行文件的目录安装 |
-| 启动日志：`没有找到内置 'feishu' 适配器工厂` | 官方 `feishu` 未启用，或未在同一进程注册 | 启用官方飞书平台并重启网关；确认 Hermes 是 0.21.x | 不要让其他插件禁用或抢占 `feishu` |
+| 启动日志：`没有找到官方 'feishu' 适配器工厂` | 官方 `feishu` 未启用，或未在同一进程注册 | Hermes 1.0+ 把 `feishu` 与 `larkdeck` 都加进 `plugins.enabled` 后重启；0.21–0.23 确认内置 Feishu 没有被禁用 | 升级 Hermes 1.0 时保留官方 Feishu 插件，不要让其他插件抢占 `feishu` |
 | Hermes 0.21.4 下插件加载超时、飞书退回纯文本 | 旧版插件与延迟平台加载流程互等 | 升级 LarkDeck 到当前版本并重启网关；不要用 `plugins.load_timeout_seconds: 0` 绕过 | 跟随当前发布版本 |
 | 装了插件但回复还是纯文本 | 没重启网关，或 `plugins.enabled` 漏加 `larkdeck` | 补配置后 `hermes gateway restart`；用 `/larkdeck status` 确认已接管 | 每次改启用项后重启并验证 |
 | `/larkdeck` 敲了没反应 | 老版 Hermes 没有命令注册接口，或命令是在生成回答期间发的、被排队 | 等回合结束再试；CLI / TUI 里可直接执行。仍不行就看自检卡里的命令注册说明 | 升级 Hermes 与 LarkDeck |

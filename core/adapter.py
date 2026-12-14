@@ -1,12 +1,13 @@
-"""LarkDeck —— 用「继承 + 覆盖」给内置飞书适配器换上卡片渲染。
+"""LarkDeck —— 用「继承 + 覆盖」给官方飞书适配器换上卡片渲染。
 
 架构（三句话）
 --------------
-1. Hermes 的 ``platform_registry`` 对同名平台是**最后写入者胜**。larkdeck 在内置
-   ``feishu`` 平台注册之后再注册一次 ``feishu``，于是被解析到的就是我们的工厂。
-2. 我们的工厂先向注册表问出**内置适配器的真实类**，然后用
-   ``type("LarkDeckFeishuAdapter", (LarkDeckMixin, <内置类>), {})`` **直接构造**一个
-   实例 —— 鉴权、WebSocket、长连接守护、媒体、重试、限流全都继承自内置类。
+1. Hermes 的 ``platform_registry`` 对同名平台是**最后写入者胜**。Hermes 0.21–0.23
+   由 bundled 层提供 ``feishu``，Hermes 1.0 起改由官方 ``feishu`` 插件提供；
+   larkdeck 的 manifest 让独立插件先加载，再注册同名平台，于是解析到的是我们的工厂。
+2. 我们的工厂先向注册表问出**官方适配器的真实类**，然后用
+   ``type("LarkDeckFeishuAdapter", (LarkDeckMixin, <官方类>), {})`` **直接构造**一个
+   实例 —— 鉴权、WebSocket、长连接守护、媒体、重试、限流全都继承自官方类。
 3. 于是只需要覆盖四处：``send`` / ``edit_message`` / ``send_clarify`` /
    ``_on_card_action_trigger``，其余全部继承。
 
@@ -19,18 +20,18 @@ CPython 允许改 ``__class__`` 的前提之一是「新类的**直接基类链*
 
 按钮回调为什么能接上
 --------------------
-内置适配器在 ``_prepare_client()`` → ``_build_event_handler()`` 里用
+父类适配器在 ``_prepare_client()`` → ``_build_event_handler()`` 里用
 ``register_p2_card_action_trigger(self._on_card_action_trigger)`` 注册**绑定方法**
 （0.21.1 实测：注册点写在 ``_build_event_handler``，由 ``_prepare_client`` 调用，
 而 ``_prepare_client`` 又晚于我们构造实例的时机）。所以那一刻按 MRO 解析出的就是
-本类的实现。若哪天内置改成在 ``__init__`` 里注册，这里就会静默失效，
+本类的实现。若哪天父类改成在 ``__init__`` 里注册，这里就会静默失效，
 ``tests/check_override.py`` 专门盯着这一点。
 
-为什么这么绕而**不** import 内置适配器模块
-------------------------------------------
-内置适配器所在目录名、包名、加载方式都可能随 Hermes 版本变（Mac 是
+为什么这么绕而**不** import 父类适配器模块
+--------------------------------------
+父类适配器所在目录名、包名、加载方式都可能随 Hermes 版本变（Hermes 0.21 的 Mac 路径是
 ``~/.hermes/hermes-agent/plugins/platforms/feishu/``，NAS 是
-``/opt/hermes/plugins/platforms/feishu/``）。从注册表里取「上一个工厂」是唯一
+``/opt/hermes/plugins/platforms/feishu/``；Hermes 1.0+ 则是独立插件包）。从注册表里取「上一个工厂」是唯一
 不依赖任何路径的接法 —— 也正因如此，Hermes 升级后本插件不需要重装、不需要重新注入。
 
 流式链路（全部是官方公开契约，无源码改写）
@@ -3128,14 +3129,14 @@ def _ld_status_text(status: Any) -> str:
 
 
 class LarkDeckMixin:
-    """叠在内置 FeishuAdapter 之上的卡片渲染层。
+    """叠在运行时官方 FeishuAdapter 之上的卡片渲染层。
 
-    不继承 ``BasePlatformAdapter`` —— 所有父类实现都来自被叠加的内置类，
-    这样既避免 MRO 冲突，也保证「内置有什么我们就有什么」。
+    不继承 ``BasePlatformAdapter`` —— 所有父类实现都来自被叠加的官方适配器类，
+    这样既避免 MRO 冲突，也保证「父类有什么我们就有什么」。
 
     ``__slots__ = ()`` 是刻意的：混入层不持有任何实例状态，状态一律挂在
     ``_ld_*`` 属性上（``_ld_setup()`` 里初始化）。这样这个类可以干净地叠在
-    任何内置适配器类之前，不参与任何内存布局假设。
+    任何官方适配器类之前，不参与任何内存布局假设。
     """
 
     __slots__ = ()
@@ -4092,7 +4093,7 @@ class LarkDeckMixin:
     async def _ld_send_card(self, chat_id: str, card: Dict[str, Any], *,
                             reply_to: Optional[str] = None,
                             metadata: Optional[Dict[str, Any]] = None) -> Any:
-        """复用内置适配器的发送原语（含重试 / 限流 / token 处理）。
+        """复用父类适配器的发送原语（含重试 / 限流 / token 处理）。
 
         ⚠️ **R9 审计「中-1」的落点之一：真的发出去一张卡，就在这里记一笔。**
         以前账本只在 ``_ld_stream_frame`` 里记，于是非 native 的官方卡片路径
@@ -7535,18 +7536,18 @@ class LarkDeckMixin:
             logger.warning("[larkdeck] 澄清卡发送未成功（%s），回落内置文字提问",
                            getattr(result, "error", "unknown"))
         except Exception as exc:
-            logger.warning("[larkdeck] 澄清卡异常，回落内置文字提问: %s", exc, exc_info=True)
+            logger.warning("[larkdeck] 澄清卡异常，回落父类文字提问: %s", exc, exc_info=True)
         return await fallback()
 
     # ------------------------------------------------------- 卡片点击回调
     def _on_card_action_trigger(self, data: Any) -> Any:
-        """拦截 larkdeck 自己的按钮；其余点击原样交回内置实现。
+        """拦截 larkdeck 自己的按钮；其余点击原样交回父类实现。
 
-        这是内置适配器在 ``_build_event_handler`` 里用
+        这是父类适配器在 ``_build_event_handler`` 里用
         ``register_p2_card_action_trigger(self._on_card_action_trigger)`` 注册的
         **绑定方法**，所以 MRO 优先的覆盖会自动生效 —— 无需另注册事件。
 
-        交回内置实现那一步**必须自己再兜一层**：内置哪天改名/移除这个方法，
+        交回父类实现那一步**必须自己再兜一层**：父类哪天改名/移除这个方法，
         ``super()`` 会抛 ``AttributeError`` 直接穿透进 SDK 回调线程，而这里正是
         「别人的卡」（审批卡等）的必经之路 —— 不能因为我们的兜底把点击整条炸掉。
         ``_on_card_action_trigger`` 已登记在 ``compat.CALLBACK_ADAPTER_ATTRS``。
@@ -7648,7 +7649,7 @@ class LarkDeckMixin:
         """把点击原样交回内置实现；内置没有该方法时安全收场，绝不抛进回调线程。"""
         fallback = getattr(super(), "_on_card_action_trigger", None)
         if not callable(fallback):
-            logger.warning("[larkdeck] 内置适配器没有 _on_card_action_trigger，放弃这次点击")
+            logger.warning("[larkdeck] 官方 Feishu 适配器没有 _on_card_action_trigger，放弃这次点击")
             return self._ld_card_response_safe()
         try:
             return fallback(data)
@@ -8083,7 +8084,11 @@ class LarkDeckMixin:
 
         operator = getattr(event, "operator", None)
         open_id = str(getattr(operator, "open_id", "") or "")
-        if not self._is_interactive_operator_authorized(open_id):
+        user_id = str(getattr(operator, "user_id", "") or "")
+        union_id = str(getattr(operator, "union_id", "") or "")
+        if not _compat.operator_authorized(
+                self, open_id=open_id, user_id=user_id, union_id=union_id,
+                chat_id=_event_chat_id(event)):
             logger.warning("[larkdeck] 未授权的澄清点击 by %s，回一条 toast（P1b）",
                            open_id or "<unknown>")
             return self._ld_toast_or_noop(kind="error", text_key="clarify.toast_unauthorized")
@@ -8245,7 +8250,7 @@ def _log_probe_report(report: Dict[str, Any]) -> None:
         logger.info("[larkdeck] 能力探测：%s", detail)
     # 这两组的缺失都只会「静默失灵」，所以必须在启动时说出来（别等用户来报「怎么没变色」）
     if missing_signal:
-        logger.warning("[larkdeck] 能力探测：内置适配器缺少 %s —— "
+        logger.warning("[larkdeck] 能力探测：官方 Feishu 适配器缺少 %s —— "
                        "`/stop` 之后卡片不会变成中止色（而且不会有别的提示）", missing_signal)
     # P1b：核心查找名的静态 best-effort 探测。True=在位，False=改名/缺失，None=未取证。
     # 不改任何行为，只在启动日志里把「/stop 后卡片可能不变色」的另一种失灵说清楚。
@@ -8255,12 +8260,12 @@ def _log_probe_report(report: Dict[str, Any]) -> None:
                        "getattr(type(adapter), %r) 的查找点 —— `/stop` 后卡片可能不会变色",
                        _compat.CORE_INTERRUPT_LOOKUP)
     if missing_reactions:
-        logger.warning("[larkdeck] 能力探测：内置适配器缺少 %s —— "
+        logger.warning("[larkdeck] 能力探测：官方 Feishu 适配器缺少 %s —— "
                        "`reactions: false` 会静默失效（「处理中」表情照旧）", missing_reactions)
     missing_display = list(report.get("missing_display_chrome") or [])
     if missing_display:
-        logger.warning("[larkdeck] 能力探测：内置适配器缺少 %s —— "
-                       "工具行会重新并进正文（「干净卡片」静默失效）", missing_display)
+        logger.info("[larkdeck] 能力探测：父类没有 %s 扩展点；当前 own 正文不走该扩展点，"
+                    "默认净化不受影响（legacy / 强制保留进度行需另验）", missing_display)
 
 
 #: 我们自己的层用的名字（`LarkDeckMixin` 与 `merged_class()` 造出来的类名）。
@@ -8338,13 +8343,13 @@ def _discover_base_class(base_factory: Any, config: Any) -> type:
     if cached is None:
         cached = type(base_factory(config))
         _BASE_CLASSES[base_factory] = cached
-        logger.debug("[larkdeck] 内置适配器类 = %s.%s",
+        logger.debug("[larkdeck] 官方 Feishu 适配器类 = %s.%s",
                      cached.__module__, cached.__qualname__)
     return cached
 
 
 def build_adapter(base_factory: Any, config: Any) -> Any:
-    """造一个「内置适配器 + 卡片层」实例。任何一步失败都退回内置适配器。
+    """造一个「官方适配器 + 卡片层」实例。任何一步失败都退回父类适配器。
 
     为什么是**重新构造**而不是改 ``instance.__class__``
     --------------------------------------------------
@@ -8364,7 +8369,7 @@ def build_adapter(base_factory: Any, config: Any) -> Any:
     try:
         base_cls = _discover_base_class(base_factory, config)
     except Exception as exc:
-        _remember_selfcheck(False, f"无法解析内置适配器类: {exc}")
+        _remember_selfcheck(False, f"无法解析官方 Feishu 适配器类: {exc}")
         return base_factory(config)
 
     # 完整能力快照 —— 点击回调路径与可选接口**只有这里能看见**。
@@ -8379,7 +8384,7 @@ def build_adapter(base_factory: Any, config: Any) -> Any:
     _log_probe_report(report)
     if not report.get("ok"):
         missing = ", ".join(str(x) for x in (report.get("missing_required") or []))
-        _remember_selfcheck(False, "内置适配器缺少所需接口: " + (missing or "未知"))
+        _remember_selfcheck(False, "官方 Feishu 适配器缺少所需接口: " + (missing or "未知"))
         return base_factory(config)
 
     try:
@@ -8387,7 +8392,7 @@ def build_adapter(base_factory: Any, config: Any) -> Any:
         adapter._ld_setup()
     except Exception as exc:  # 卡片层构造失败绝不能让飞书起不来
         _remember_selfcheck(False, f"卡片层构造失败: {exc}")
-        logger.error("[larkdeck] 卡片层构造失败，退回内置适配器: %s", exc, exc_info=True)
+        logger.error("[larkdeck] 卡片层构造失败，退回官方 Feishu 适配器: %s", exc, exc_info=True)
         return base_factory(config)
 
     # 只有走到这里才算「覆盖层接管成功」；状态卡据此显示「已接管」，而不是「探测跑了」。
@@ -9105,12 +9110,14 @@ def _make_standalone_sender(factory: Any, fallback: Any) -> Any:
 
 
 def _resolve_builtin_platform_entry(platform_registry: Any, platform_entry_cls: Any) -> Any:
-    """Resolve the built-in Feishu platform entry without tripping a deferred-loader deadlock.
+    """Resolve the official Feishu platform entry without tripping a deferred-loader deadlock.
 
-    Hermes 0.21.4 registers bundled platforms as deferred registry loaders. Calling
+    Hermes 0.21.4 registered bundled platforms as deferred registry loaders. Calling
     ``platform_registry.get()`` from a plugin-load deadline worker makes that loader take the
     discovery RLock which the sweep's main thread holds while it joins this very worker ⇒
     mutual wait until ``plugins.load_timeout_seconds`` fires and the takeover is dropped.
+    Hermes 1.0 moves Feishu to an independent plugin; the manifest dependency gives that
+    plugin's concrete registry entry the same helper without importing plugin internals.
     Three cases:
       * a concrete entry (old Hermes / warm registry) is reused as-is;
       * a deferred loader is bypassed by importing the bundled module directly
@@ -9153,7 +9160,7 @@ def _resolve_builtin_platform_entry(platform_registry: Any, platform_entry_cls: 
 
 
 def register(ctx: Any) -> None:
-    """插件入口：抢占 ``feishu`` 平台名，并把卡片层叠到内置适配器上。"""
+    """插件入口：抢占 ``feishu`` 平台名，并把卡片层叠到官方适配器上。"""
     try:
         from dataclasses import fields as _dc_fields
 
@@ -9176,7 +9183,7 @@ def register(ctx: Any) -> None:
         _remember_selfcheck(False, f"解析内置 '{PLATFORM_NAME}' 平台失败: {exc}")
         return
     if builtin is None or getattr(builtin, "adapter_factory", None) is None:
-        _remember_selfcheck(False, f"没有找到内置 '{PLATFORM_NAME}' 适配器工厂")
+        _remember_selfcheck(False, f"没有找到官方 '{PLATFORM_NAME}' 适配器工厂")
         return
     base_factory = builtin.adapter_factory
 

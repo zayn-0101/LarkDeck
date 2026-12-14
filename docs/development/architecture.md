@@ -5,22 +5,25 @@
 
 ## 全景
 
-LarkDeck 是 Hermes 的平台插件，只做两件事：
+LarkDeck 是 Hermes 的平台插件，只做三件事：
 
-1. 通过 `ctx.register_platform()` 覆盖内置 `feishu` 平台；
-2. 通过 `ctx.register_hook()` 订阅官方钩子，拿卡片需要的过程数据。
+1. 用 manifest v2 的 `requires_plugins: [feishu]` 让官方 Feishu 插件先加载；
+2. 通过 `ctx.register_platform()` 覆盖同名 `feishu` 平台；
+3. 通过 `ctx.register_hook()` 订阅官方钩子，拿卡片需要的过程数据。
 
-不修改 Hermes 源码，不 monkeypatch，不依赖内置适配器的目录结构。
+不修改 Hermes 源码，不 monkeypatch，不依赖官方适配器的目录结构。Hermes 0.21–0.23
+没有独立 Feishu 插件时，依赖只告警，平台来自 Hermes 的 bundled 层；Hermes 1.0+
+则由官方 `feishu` 插件先注册。
 
 ```text
 Hermes gateway
-     │ 解析 feishu 平台
+     │ 先加载 bundled Feishu / 官方 Feishu 插件，再按 manifest 依赖加载 LarkDeck
      ▼
 platform_registry ─── 最后写入者胜 ───► LarkDeck 工厂
      │                                      │
-     │ 内置工厂先造一个实例                 │ 问出内置适配器的真实类
+     │ 官方工厂先造一个实例                 │ 问出官方适配器的真实类
      ▼                                      ▼
-内置 FeishuAdapter 类 ──────────► merged_class(Mixin + 内置类)
+官方 FeishuAdapter 类 ──────────► merged_class(Mixin + 官方类)
                                             │
                      ┌──────────────────────┴──────────────────────┐
                      ▼                                             ▼
@@ -36,20 +39,33 @@ platform_registry ─── 最后写入者胜 ───► LarkDeck 工厂
 
 ## 平台覆盖
 
-`register()` 从注册表拿到内置 `feishu` 的 entry，再把工厂注册回去：
+`plugin.yaml` 的 manifest v2 依赖先确定加载顺序，`register()` 再从注册表拿到
+官方 `feishu` 的 entry，把工厂注册回去：
 
-1. 先解析内置 entry。Hermes 新版本可能把 bundled 平台注册成延迟加载器，因此要避开
+1. 先解析官方 entry。Hermes 旧版本可能把 bundled 平台注册成延迟加载器，因此要避开
    插件加载线程里的注册表锁；`_resolve_builtin_platform_entry()` 负责这三条路径。
-2. 内置 entry 的字段从 dataclass 派生透传，身份字段除外。`standalone_sender_fn` 有意换成
-   卡片 sender，带媒体附件的块回落内置 sender；`register_platform()` 是替换而非合并，
+   函数名保留 `builtin` 是历史命名，当前也处理 Hermes 1.0 独立 Feishu 插件的具体 entry。
+2. 官方 entry 的字段从 dataclass 派生透传，身份字段除外。`standalone_sender_fn` 有意换成
+   卡片 sender，带媒体附件的块回落官方 sender；`register_platform()` 是替换而非合并，
    遗漏其他字段可能关掉上游能力。
-3. 工厂是 `build_adapter(base_factory, config)`：先造一个内置实例问出它的真实类，
-   再用 `type("LarkDeckFeishuAdapter", (LarkDeckMixin, 内置类), {})` 直接构造。
+3. 工厂是 `build_adapter(base_factory, config)`：先造一个官方实例问出它的真实类，
+   再用 `type("LarkDeckFeishuAdapter", (LarkDeckMixin, 官方类), {})` 直接构造。
    实例的内存布局和 MRO 都保持干净，零参 `super()` 正常工作。
-4. 探测内置类必需接口；任何一步失败都返回原来的 `base_factory(config)`，飞书照常工作。
+4. 探测官方类必需接口；任何一步失败都返回原来的 `base_factory(config)`，飞书照常工作。
 
 `merged_class()` 会剥掉可能已有的 LarkDeck 层，避免插件热重载时套娃 —— 混入层套两层会
 让 `super()` 回落路径执行两遍。
+
+官方 Feishu 2.x 还移除了 `_is_interactive_operator_authorized()`，把点击授权放到同包的
+`cards.authz.is_operator_authorized(adapter, open_id, *, user_id=..., union_id=..., chat_id=...)`。
+`compat.operator_auth_backend()` 先按运行时类探测旧方法，再从已加载的模块表找到新的
+`cards.authz`，不主动 import Feishu 私有模块。两套接口都不存在或调用抛异常时**拒绝点击**；
+这里的 fail-closed 防止按钮载荷被当成普通消息送进会话，与普通卡片发送失败时的 fail-open
+是两条不同边界。
+
+官方 Feishu 2.x 也不再提供 `format_tool_event` 与 `gateway.stream_events.ToolCallChunk`。
+LarkDeck 默认 `body_source: own` 本来就从 `on_stream_delta(kind="text")` 拿正文，因此
+父类没有这个显示扩展点只记一条 INFO；不能据此宣称现役“干净卡片”净化失效。
 
 ## 模块职责
 
